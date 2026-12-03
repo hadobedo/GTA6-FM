@@ -602,8 +602,11 @@ int main(void) {
     }
     if (game_install_caves() == 0) {
         g_game_ok = 1;
+        int co = game_coexist_info();
+        if (co & 1) L("game: coexistence — VI-Patch detected, reusing caves");
+        if (co & 2) L("game: coexistence — MVFG detected, clone relocated, caves skipped");
         L("game: radio wheel + caves installed");
-        notify("FM injected");
+        notify(co ? "FM injected (coexist)" : "FM injected");
     } else {
         L("game: caves failed, playing without auto-switch");
         notify("FM injected");

@@ -16,3 +16,4 @@ void game_update_name(const char *title);
 int game_poll_pad(void);
 void game_tune_custom(void);
 int game_check_readd(void);
+int game_coexist_info(void);

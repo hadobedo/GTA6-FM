@@ -8,9 +8,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
 #include <sys/user.h>
+#include <netinet/in.h>
 #include <ps5/kernel.h>
 #include "game.h"
 #include "offcave.h"
@@ -18,6 +21,8 @@
 
 #define TITLE       "PPSA38500"
 #define PAGE_RVA    0xE7C6000u
+#define PAGE_RVA_ALT 0xE7C3000u   // alternate clone location when MVFG occupies PAGE_RVA
+#define MVFG_MAGIC  0x6765526d36415447ull  // "GTA6mReg" — MVFG reg_shared signature
 #define ST_SIZE     0x670u
 #define AS_OFF      0x700u
 #define AS_MAX      0x400u
@@ -87,6 +92,12 @@ int sceKernelGetAppInfo(int pid, void *info);
 
 static void game_ui_entry(void);
 static void game_cap_install(void);
+
+// Coexistence: detected state of other payloads
+static int g_vipatch_detected;    // 1 = VI-Patch is running
+static int g_mvfg_detected;       // 1 = MVFG is running (owns BSS 0xE7C6000+ and caves)
+static int g_ext_custom;          // 1 = Custom station was added by another payload
+static int g_ext_caves;           // 1 = caves already installed by another payload
 
 // ---- helpers ----
 
@@ -173,13 +184,35 @@ pid_t game_find_gta(void) {
 
 pid_t game_get_pid(void) { return g_pid; }
 
+static int port_busy(int port) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0); if (s < 0) return 0;
+    struct sockaddr_in a; memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET; a.sin_port = htons(port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int busy = bind(s, (struct sockaddr *)&a, sizeof a) != 0;
+    close(s); return busy;
+}
+
 int game_init(game_log_fn log) {
     L = log;
     g_pid = game_find_gta();
     if (g_pid < 0) { L("game: GTA VI not running"); return -1; }
     g_base = 0x400000;
+    // Coexistence: detect VI-Patch by its lock port (47991)
+    g_vipatch_detected = port_busy(47991);
+    if (g_vipatch_detected) L("game: VI-Patch detected (port 47991 busy)");
+
+    // Coexistence: detect MVFG by its data directory (filesystem check is reliable
+    // even before MVFG writes its reg_shared — it installs hooks late, after game init)
     g_clone = g_base + PAGE_RVA;
-    L("game: GTA VI pid %d, eboot base 0x%llx", (int)g_pid, (unsigned long long)g_base);
+
+    struct stat sb;
+    if (stat("/data/ps5-fg-mvfg", &sb) == 0 && (sb.st_mode & S_IFDIR)) {
+        g_mvfg_detected = 1;
+        L("game: MVFG detected (/data/ps5-fg-mvfg exists), will hijack station in-place");
+    }
+
+    L("game: GTA VI pid %d, eboot base 0x%llx, clone at 0x%llx",
+      (int)g_pid, (unsigned long long)g_base, (unsigned long long)g_clone);
     return 0;
 }
 
@@ -218,19 +251,37 @@ int game_add_custom(void) {
     static uint64_t list[256];
     if (rd(g_obj + O_LIST, list, 8 * (count + 1))) { L("game_add: list read failed"); return -1; }
 
+    // Coexistence: check if another payload (VI-Patch) already has Custom in the wheel
+    // by looking for any station whose asset name hash is RC_HASH or VIP_RADIO_CUSTOM
     int in_list = -1;
     for (uint32_t i = 0; i < count; i++) if (list[i] == g_clone) in_list = (int)i;
+
+    if (in_list < 0 && g_vipatch_detected) {
+        for (uint32_t i = 0; i < wheel; i++) {
+            if (!list[i]) continue;
+            uint64_t as = 0; uint32_t h = 0;
+            if (!rd(list[i] + ST_ASSET, &as, 8) && as && !rd(as + 8, &h, 4) && h == RC_HASH) {
+                g_clone = list[i];
+                g_ext_custom = 1;
+                L("game_add: VI-Patch Custom station found at index %u (%llx), attaching", i, (unsigned long long)g_clone);
+                game_ui_entry();
+                return 0;
+            }
+        }
+    }
+
     if (in_list >= 0)
         L("game_add: Custom already in list (index %d), refreshing", in_list);
 
     uint64_t cur = rq(g_obj + O_CUR);
     uint64_t tpl = 0;
+    int tpl_idx = -1;
     static uint8_t st[ST_SIZE];
     for (uint32_t i = 1; i < wheel && !tpl; i++) {
         if (list[i] == cur || !list[i] || rd(list[i], st, ST_SIZE)) continue;
         uint64_t s0, s18, s198, s270;
         memcpy(&s0, st, 8); memcpy(&s18, st + 0x18, 8); memcpy(&s198, st + 0x198, 8); memcpy(&s270, st + 0x270, 8);
-        if (s0 == list[i] && s18 == s0 + 0x20 && s198 == s0 + 0x1A0 && s270 == s0 + 0x278) tpl = list[i];
+        if (s0 == list[i] && s18 == s0 + 0x20 && s198 == s0 + 0x1A0 && s270 == s0 + 0x278) { tpl = list[i]; tpl_idx = (int)i; }
     }
     if (!tpl) { L("game_add: no sane idle wheel station found"); return -1; }
 
@@ -240,6 +291,21 @@ int game_add_custom(void) {
     uint32_t alen = AS_MAX;
     for (uint32_t k = 12; k + 5 <= AS_MAX; k++)
         if (as[k] == 0x10 && as[k + 2] == 0xa0 && as[k + 3] == 0xaa && as[k + 4] == 0xaa) { alen = k; break; }
+
+    // MVFG mode: hijack the template station in-place (game heap, safe from MVFG)
+    // instead of cloning to BSS which MVFG overwrites
+    if (g_mvfg_detected && in_list < 0) {
+        uint32_t h = joaat("VIP_RADIO_CUSTOM");
+        wr(asset + 8, &h, 4);
+        if (alen > 0x48) { uint32_t z = 0; wr(asset + 0x3c, &z, 4); }
+        { uint32_t z = 0; wr(asset + 0x38, &z, 4); }
+        { uint32_t m1 = 0xFFFFFFFFu; wr(tpl + 0x624, &m1, 4); }
+        g_clone = tpl;
+        L("game_add: MVFG mode — hijacked station at index %d (%llx) as Custom, hash %08x",
+          tpl_idx, (unsigned long long)tpl, h);
+        game_ui_entry();
+        return 0;
+    }
 
     uint64_t c0 = g_clone, c18 = g_clone + 0x20, c198 = g_clone + 0x1A0, c270 = g_clone + 0x278, ca = g_clone + AS_OFF;
     memcpy(st, &c0, 8); memcpy(st + 0x18, &c18, 8); memcpy(st + 0x198, &c198, 8); memcpy(st + 0x270, &c270, 8);
@@ -414,7 +480,14 @@ static void game_cap_poll(void) {
 #define NAME_LEN  128
 
 void game_update_name(const char *title) {
-    if (g_cap_installed != 2 || !g_cap_tobj) return;
+    if (!g_cap_tobj) {
+        if (g_cap_installed == 2) return;
+        if (!g_mvfg_detected) return;
+        // MVFG mode: no capture cave, skip text object writes
+        return;
+    }
+    if (g_cap_installed != 2) return;
+
     uint64_t vt = 0, str = 0;
     if (rd(g_cap_tobj, &vt, 8) || rd(g_cap_tobj + 8, &str, 8) || !str) return;
     if (vt != g_base + 0xA7B7D20u - 0x400000u) return;
@@ -429,7 +502,8 @@ void game_update_name(const char *title) {
     if (strncmp(cur, buf, tl + 1))
         wr(str, buf, tl + 1);
 
-    wr(g_base + NAME_BUF, buf, tl + 1);
+    if (!g_mvfg_detected)
+        wr(g_base + NAME_BUF, buf, tl + 1);
 }
 
 // ---- emitter scanning ----
@@ -459,6 +533,13 @@ int game_install_caves(void) {
     g_cr3 = proc_cr3(g_pid);
     if (!g_cr3) { L("game_caves: no page table"); return -1; }
 
+    if (g_mvfg_detected) {
+        L("game_caves: MVFG owns cave region, skipping cave installation");
+        L("game_caves: running without silent-audio and radio-off detection");
+        game_cap_install();
+        return 0;
+    }
+
     // --- skip cave ---
     uint8_t site[8], cave[sizeof SKIP_CAVE / 2], cur[sizeof cave];
     int cn = hexb(SKIP_CAVE, cave, sizeof cave);
@@ -466,20 +547,28 @@ int game_install_caves(void) {
     int skip_ours = site[0] == 0xe9;
     if (!skip_ours && memcmp(site, S_ORIG, 8)) { L("game_caves: skip site not original"); return -1; }
     if (prw(g_base + S_CAVE, cur, cn, 0)) { L("game_caves: skip cave read failed"); return -1; }
-    for (int i = 0; i < cn; i++) if (cur[i] && cur[i] != cave[i]) { L("game_caves: skip cave not free, overwriting"); break; }
 
-    uint32_t z[2] = { 0, 0 };
-    if (prw(g_base + S_ON, z, 8, 1)) { L("game_caves: bss words not writable"); return -1; }
-    prw(g_base + S_CAVE, cave, cn, 1);
-    if (!skip_ours) {
-        int32_t rel = (int32_t)(S_CAVE - (S_SITE + 5));
-        uint8_t j[8] = { 0xe9, 0, 0, 0, 0, 0x90, 0x90, 0x90 };
-        memcpy(j + 1, &rel, 4);
-        prw(g_base + S_SITE, j, 8, 1);
+    int skip_occupied = 0;
+    for (int i = 0; i < cn; i++) if (cur[i] && cur[i] != cave[i]) { skip_occupied = 1; break; }
+
+    if (skip_occupied && g_vipatch_detected) {
+        L("game_caves: skip cave occupied by VI-Patch, reusing");
+        g_caves_installed = 1;
+        g_ext_caves = 1;
+    } else {
+        uint32_t z[2] = { 0, 0 };
+        if (prw(g_base + S_ON, z, 8, 1)) { L("game_caves: bss words not writable"); return -1; }
+        prw(g_base + S_CAVE, cave, cn, 1);
+        if (!skip_ours) {
+            int32_t rel = (int32_t)(S_CAVE - (S_SITE + 5));
+            uint8_t j[8] = { 0xe9, 0, 0, 0, 0, 0x90, 0x90, 0x90 };
+            memcpy(j + 1, &rel, 4);
+            prw(g_base + S_SITE, j, 8, 1);
+        }
+        uint32_t on = 1; prw(g_base + S_ON, &on, 4, 1);
+        g_caves_installed = 1;
+        L("game_caves: skip cave installed");
     }
-    uint32_t on = 1; prw(g_base + S_ON, &on, 4, 1);
-    g_caves_installed = 1;
-    L("game_caves: skip cave installed");
 
     // --- off cave ---
     uint8_t osite[7], ocave[sizeof OFF_CAVE / 2], ocur[sizeof ocave];
@@ -487,30 +576,42 @@ int game_install_caves(void) {
     if (prw(g_base + SITE, osite, 7, 0)) { L("game_caves: off site read failed"); return 0; }
     int off_site_ours = osite[0] == 0xe9;
     if (!off_site_ours && memcmp(osite, SITE_ORIG, 7)) {
-        L("game_caves: off site not original, skipping off cave");
-        return 0;
+        L("game_caves: off site already hooked by another payload, reusing");
+        g_offcave_installed = 1;
+        goto cap;
     }
     if (prw(g_base + CAVE_OFF, ocur, ocn, 0)) { L("game_caves: off cave read failed"); return 0; }
-    for (int i = 0; i < ocn; i++) if (ocur[i] && ocur[i] != ocave[i]) { L("game_caves: off cave not free, overwriting"); break; }
 
-    uint8_t words[0x14]; memset(words, 0, sizeof words);
-    prw(g_base + REQP, words, sizeof words, 1);
-    prw(g_base + CAVE_OFF, ocave, ocn, 1);
-    if (!off_site_ours) {
-        int32_t rel = (int32_t)(CAVE_OFF - (SITE + 5));
-        uint8_t jmp[7] = { 0xe9, 0, 0, 0, 0, 0x90, 0x90 };
-        memcpy(jmp + 1, &rel, 4);
-        prw(g_base + SITE, jmp, 7, 1);
+    int off_occupied = 0;
+    for (int i = 0; i < ocn; i++) if (ocur[i] && ocur[i] != ocave[i]) { off_occupied = 1; break; }
+
+    if (off_occupied && g_vipatch_detected) {
+        L("game_caves: off cave occupied by VI-Patch, reusing");
+        g_offcave_installed = 1;
+    } else {
+        uint8_t words[0x14]; memset(words, 0, sizeof words);
+        prw(g_base + REQP, words, sizeof words, 1);
+        prw(g_base + CAVE_OFF, ocave, ocn, 1);
+        if (!off_site_ours) {
+            int32_t rel = (int32_t)(CAVE_OFF - (SITE + 5));
+            uint8_t jmp[7] = { 0xe9, 0, 0, 0, 0, 0x90, 0x90 };
+            memcpy(jmp + 1, &rel, 4);
+            prw(g_base + SITE, jmp, 7, 1);
+        }
+        g_offcave_installed = 1;
+        L("game_caves: off cave installed");
     }
-    g_offcave_installed = 1;
-    L("game_caves: off cave installed");
+cap:
 
     game_cap_install();
     return 0;
 }
 
+int game_coexist_info(void) { return g_vipatch_detected | (g_mvfg_detected << 1); }
+
 void game_cleanup_caves(void) {
     if (g_pid < 0 || !g_cr3) return;
+    if (g_ext_caves) { L("game_caves: external caves, skipping cleanup"); return; }
     if (g_caves_installed) {
         uint32_t off = 0;
         prw(g_base + S_ON, &off, 4, 1);
