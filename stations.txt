@@ -1,0 +1,71 @@
+# GTA6-FM Internet Radio Stations
+# Format: Station Name=http://stream-url:port/path
+# HTTP only - HTTPS will NOT work
+#
+# --- 90s Hits ---
+90s90s Hits=http://streams.90s90s.de/pop/mp3-192/streams.90s90s.de/
+Eurodance Classic=http://quincy.torontocast.com:2380/stream
+#
+# --- 80s Hits ---
+.977 80s=http://29318.live.streamtheworld.com/977_80_SC
+100% Radio 80=http://100radio-80.ice.infomaniak.ch/100radio-80-128.mp3
+1000 HITS 80s=http://c2.auracast.net:8048/stream
+#
+# --- Top 40 / Current Pop ---
+Radio 105=http://icecast.unitedradio.it/Radio105.mp3
+FUN Radio=http://icecast.funradio.fr/fun-1-44-128
+#
+# --- Classic Rock (70s-80s) ---
+Virgin Radio Classic Rock=http://icy.unitedradio.it/VirginRockClassics.mp3
+THE LYNX CLASSIC ROCK=http://rock-lynxradio.radioca.st/stream
+THE LYNX SUPER 70S=http://70s-lynxradio.radioca.st/stream
+#
+# --- Hard Rock / Metal ---
+Hard Rock Heaven=http://hydra.cdnstream.com/1521_128
+ChroniX Radio Metalcore=http://usa17.fastcast4u.com:5508/stream
+#
+# --- Grunge / Alternative ---
+90s90s Grunge=http://streams.90s90s.de/grunge/mp3-192/
+Studio Brussel=http://icecast.vrtcdn.be/stubru-mid.mp3
+#
+# --- Hip Hop / R&B ---
+2000 FM - RnB & Hip-Hop=http://bigrradio.cdnstream1.com/5105_128
+RDMIX LOVE SONGS=http://maggie.torontocast.com:8022/stream
+#
+# --- Electronic / Dance ---
+Loca FM Urban=http://locafm02.we4stream.com:8015/live
+Bassdrive DnB=http://bassdrive.radioca.st:8702/
+Nightwave Plaza=http://radio.plaza.one/mp3
+#
+# --- Lo-Fi / Chill / Ambient ---
+Lofi 24/7=http://usa9.fastcast4u.com/proxy/jamz?mp=/1
+Ambient Sleeping Pill=http://radio.stereoscenic.com/asp-h
+#
+# --- Jazz ---
+101 SMOOTH JAZZ=http://jking.cdnstream1.com/b22139_128mp3
+#
+# --- Blues ---
+1.FM Blues=http://strm112.1.fm/blues_mobile_mp3
+#
+# --- Classical ---
+Your Classical Relax=http://relax.stream.publicradio.org/relax.mp3
+#
+# --- Latin / Reggaeton ---
+Los 40 Mexico=http://17813.live.streamtheworld.com/LOS40_MEXICO_SC
+Latina Reggaeton=http://latinareggaeton.ice.infomaniak.ch/latinareggaeton.mp3
+Chocolate FM=http://streaming5.elitecomunicacion.es:8082/live.mp3
+#
+# --- Reggae ---
+La Grosse Radio Reggae=http://hd.lagrosseradio.info/lagrosseradio-reggae-192.mp3
+#
+# --- Oldies (50s-60s) ---
+Addictive 50s Golden Oldies=http://quincy.torontocast.com:2920/stream
+Nostalgie New York=http://c32.radioboss.fm:8139/stream
+J1 Gold Oldies=http://jenny.torontocast.com:8062/
+Radio Caroline=http://78.129.202.200:8040/;
+#
+# --- Country ---
+.977 Country=http://15113.live.streamtheworld.com/977_COUNTRY_SC
+#
+# --- Bollywood ---
+Hits Of Bollywood=http://stream.zeno.fm/8ty8szwpwfeuv
