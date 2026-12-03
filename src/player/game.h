@@ -14,4 +14,5 @@ int game_in_vehicle(void);
 pid_t game_get_pid(void);
 void game_update_name(const char *title);
 int game_poll_pad(void);
+void game_tune_custom(void);
 int game_check_readd(void);

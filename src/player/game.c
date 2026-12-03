@@ -273,7 +273,6 @@ int game_add_custom(void) {
         uint32_t one = 1; wr(g_obj + O_CHANGE, &one, 4);
         L("game_add: Custom refreshed in place");
         game_ui_entry();
-        game_cap_install();
         return 0;
     }
 
@@ -287,7 +286,6 @@ int game_add_custom(void) {
     L("game_add: Custom station added to wheel (slot %u)", wheel);
 
     game_ui_entry();
-    game_cap_install();
     return 0;
 }
 
@@ -387,6 +385,8 @@ static void game_cap_poll(void) {
     if (prw(g_base + CAP_RES + 8, &hits, 4, 0) || !hits) return;
     prw(g_base + CAP_RES, &obj, 8, 0);
 
+    // Restore site now that we have the text object — stop the cave from
+    // overwriting "Custom" on every lookup so game_update_name can set the title
     if (g_cap_standalone) prw(g_base + CAP_SITE, g_cap_site_bak, 8, 1);
     else prw(g_base + CAP_SITE, (void *)CAP_SITE_PAY, 8, 1);
 
@@ -400,32 +400,36 @@ static void game_cap_poll(void) {
     L("game_cap: text object %llx string %llx \"%s\" (hits %u)", (unsigned long long)obj, (unsigned long long)str, old, hits);
 
     if (vt != g_base + 0xA7B7D20u - 0x400000u) { L("game_cap: unexpected vtable: not written"); return; }
-    if (!strncmp(old, "Custom", 7)) { L("game_cap: already \"Custom\""); g_cap_tobj = obj; return; }
+    g_cap_tobj = obj;
+    if (!strncmp(old, "Custom", 7)) { L("game_cap: already \"Custom\""); return; }
     if (n < 7) { L("game_cap: text too short (%u)", (unsigned)n); return; }
 
     static const char nw[7] = { 'C', 'u', 's', 't', 'o', 'm', 0 };
     int r = wr(str, nw, 7);
     L("game_cap: wrote \"Custom\" rc %d", r);
-    g_cap_tobj = obj;
 }
 
-// ---- Now Playing: write current song title into the game's wheel text object ----
+// BSS buffer for persistent name text (survives game text refreshes)
+#define NAME_BUF  0xE7C6CC0u
+#define NAME_LEN  128
 
 void game_update_name(const char *title) {
     if (g_cap_installed != 2 || !g_cap_tobj) return;
-    uint64_t str = 0;
-    if (rd(g_cap_tobj + 8, &str, 8) || !str) return;
+    uint64_t vt = 0, str = 0;
+    if (rd(g_cap_tobj, &vt, 8) || rd(g_cap_tobj + 8, &str, 8) || !str) return;
+    if (vt != g_base + 0xA7B7D20u - 0x400000u) return;
+
+    const char *text = (title && title[0]) ? title : "Custom";
+    size_t tl = strlen(text);
+    if (tl > 30) tl = 30;
+    char buf[32]; memcpy(buf, text, tl); buf[tl] = 0;
+
     char cur[32] = {0};
     rd(str, cur, sizeof cur - 1);
-    if (!title || !title[0]) {
-        if (strncmp(cur, "Custom", 7)) wr(str, "Custom", 7);
-        return;
-    }
-    size_t tl = strlen(title);
-    if (tl > 30) tl = 30;
-    if (!strncmp(cur, title, tl) && (cur[tl] == 0 || tl == 30)) return;
-    char buf[32]; memcpy(buf, title, tl); buf[tl] = 0;
-    wr(str, buf, tl + 1);
+    if (strncmp(cur, buf, tl + 1))
+        wr(str, buf, tl + 1);
+
+    wr(g_base + NAME_BUF, buf, tl + 1);
 }
 
 // ---- emitter scanning ----
@@ -500,6 +504,8 @@ int game_install_caves(void) {
     }
     g_offcave_installed = 1;
     L("game_caves: off cave installed");
+
+    game_cap_install();
     return 0;
 }
 
@@ -554,6 +560,18 @@ int game_poll_custom(void) {
     }
 
     return is_custom ? 1 : 0;
+}
+
+// ---- auto-tune: force the game's current station to Custom ----
+
+void game_tune_custom(void) {
+    if (g_pid < 0 || !g_obj || !g_clone) return;
+    uint64_t cur = rq(g_obj + O_CUR);
+    if (cur == g_clone) return;
+    wr(g_obj + O_CUR, &g_clone, 8);
+    uint32_t one = 1;
+    wr(g_obj + O_CHANGE, &one, 4);
+    L("game_tune: forced station to Custom");
 }
 
 // ---- R1 + D-pad combos: returns 1 for next, -1 for prev, 0 for nothing ----

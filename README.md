@@ -215,7 +215,7 @@ Stations discovered via [radio-browser.info](https://www.radio-browser.info/). A
 
 ## Credits
 
-- Developed as part of the [VI-Patch](https://github.com/) project
+- **[VI-Patch](https://github.com/ZiZc3/VI-Patch)** by ZiZc3 — Radio wheel injection, code caves, vehicle detection, name capture, and game integration architecture. GTA6-FM's game integration is built on VI-Patch's reverse engineering of GTA VI's radio system (PPSA38500 v01.002.001)
 - [dr_libs](https://github.com/mackron/dr_libs) — MP3, FLAC, WAV decoding (David Reid)
 - [stb_vorbis](https://github.com/nothings/stb) — OGG Vorbis decoding (Sean Barrett)
 - [PS5 Payload SDK](https://github.com/john-tornblom/ps5-payload-sdk) — John Tornblom
