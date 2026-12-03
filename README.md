@@ -174,6 +174,45 @@ src/
 curl ftp://<ps5-ip>:2121/data/gta6-fm/radio.log
 ```
 
+## Station Credits
+
+All built-in stations are free-to-listen internet radio streams. Full credit to:
+
+| Station | Broadcaster |
+|---------|-------------|
+| 90s90s Hits / Grunge | [90s90s](https://www.90s90s.de/) |
+| .977 80s / Country | [dotFM Networks](https://www.977music.com/) |
+| 100% Radio 80 | [100% Radio](https://www.100radio.ch/) |
+| 1000 HITS 80s | [1000 HITS](https://www.1000hits.com/) |
+| Radio 105 | [Radio 105](https://www.105.net/) |
+| FUN Radio | [FUN Radio](https://www.funradio.fr/) |
+| Virgin Radio Classic Rock | [Virgin Radio Italy](https://www.virginradio.it/) |
+| THE LYNX Classic Rock / Super 70s | [The Lynx](https://www.thelynx.net/) |
+| Hard Rock Heaven | [Hard Rock Heaven](https://www.hardrock.fm/) |
+| ChroniX Radio Metalcore | [ChroniX Aggression](https://www.chronixradio.com/) |
+| Studio Brussel | [VRT](https://stubru.be/) |
+| 2000 FM RnB & Hip-Hop | [Big R Radio](https://www.bigrradio.com/) |
+| RDMIX LOVE SONGS | [RDMIX](https://rdmix.com/) |
+| Loca FM Urban | [Loca FM](https://www.locafm.com/) |
+| Bassdrive DnB | [Bassdrive](https://bassdrive.com/) |
+| Nightwave Plaza | [Nightwave Plaza](https://plaza.one/) |
+| Lofi 24/7 | [Lofi 24/7](https://www.lofi247.com/) |
+| Ambient Sleeping Pill | [Stereoscenic](https://stereoscenic.com/) |
+| 101 SMOOTH JAZZ | [101 Smooth Jazz](https://101smoothjazz.com/) |
+| 1.FM Blues | [1.FM](https://www.1.fm/) |
+| Your Classical Relax | [MPR / APM](https://www.yourclassical.org/) |
+| Los 40 Mexico | [Prisa Radio](https://los40.com.mx/) |
+| Latina Reggaeton | [Latina](https://www.latina.fr/) |
+| Chocolate FM | [Chocolate FM](https://www.chocolatefm.es/) |
+| La Grosse Radio Reggae | [La Grosse Radio](https://www.lagrosseradio.com/) |
+| Addictive 50s Golden Oldies | Addictive Radio |
+| Nostalgie New York | Nostalgie |
+| J1 Gold Oldies | [J1 Radio](https://www.j1radio.com/) |
+| Radio Caroline | [Radio Caroline](https://www.radiocaroline.co.uk/) |
+| Hits Of Bollywood | [Zeno.FM](https://zeno.fm/) |
+
+Stations discovered via [radio-browser.info](https://www.radio-browser.info/). All streams are freely available for personal listening.
+
 ## Credits
 
 - Developed as part of the [VI-Patch](https://github.com/) project
