@@ -852,6 +852,19 @@ static intptr_t inject_overlay(pid_t pid, uint8_t *elf_data, intptr_t fn_mmap,
 }
 
 // ---------------------------------------------------------------------------
+// copyin helper: try kernel_proc_copyin, fall back to ptrace PT_IO
+// ---------------------------------------------------------------------------
+static int copyin_fallback(pid_t pid, const void *buf, intptr_t addr, size_t len) {
+    int rc = kernel_proc_copyin(pid, buf, addr, len);
+    if (rc == 0) return 0;
+    L("kernel_proc_copyin failed (%d), trying pt_copyin fallback", rc);
+    rc = pt_copyin(pid, buf, addr, len);
+    if (rc == 0) { L("pt_copyin fallback succeeded"); return 0; }
+    L("pt_copyin fallback also failed (%d)", rc);
+    return rc;
+}
+
+// ---------------------------------------------------------------------------
 // sui_inject
 // ---------------------------------------------------------------------------
 int sui_inject(pid_t *shellui_pid_out, intptr_t *ring_addr_out,
@@ -963,15 +976,12 @@ int sui_inject(pid_t *shellui_pid_out, intptr_t *ring_addr_out,
         }
         L("mmap'd %zu bytes at %#lx in ShellUI", total, (unsigned long)mem);
 
-        // Make executable for the stub code
-        kernel_mprotect(sui, mem, total, PROT_READ | PROT_WRITE | PROT_EXEC);
-
-        // 6. Prepare and copy stub code
+        // 6. Prepare and copy stub code (memory is still RW from mmap)
         uint8_t stub_code[sizeof(STUB)];
         memcpy(stub_code, STUB, stub_sz);
         patch_stub(stub_code, stub_sz);
 
-        if (kernel_proc_copyin(sui, stub_code, mem, stub_sz) != 0) {
+        if (copyin_fallback(sui, stub_code, mem, stub_sz) != 0) {
             L("copyin stub failed");
             result = -3;
             goto detach;
@@ -979,6 +989,19 @@ int sui_inject(pid_t *shellui_pid_out, intptr_t *ring_addr_out,
         // The last byte of STUB is 0xCC (int3) — use as trap for pt_call
         g_trap_addr = mem + (intptr_t)stub_sz - 1;
         L("stub at %#lx, trap at %#lx", (unsigned long)mem, (unsigned long)g_trap_addr);
+
+        // Readback check: verify first 4 bytes of stub landed correctly
+        {
+            uint8_t check[4] = {0};
+            kernel_proc_copyout(sui, mem, check, sizeof check);
+            if (memcmp(check, stub_code, sizeof check) != 0) {
+                L("stub readback mismatch: got %02x%02x%02x%02x expected %02x%02x%02x%02x",
+                  check[0], check[1], check[2], check[3],
+                  stub_code[0], stub_code[1], stub_code[2], stub_code[3]);
+            } else {
+                L("stub readback OK");
+            }
+        }
 
         // 7. Prepare and copy context
         struct sui_stub_ctx ctx;
@@ -990,7 +1013,7 @@ int sui_inject(pid_t *shellui_pid_out, intptr_t *ring_addr_out,
         ctx.usleep_fn     = fn_usleep;
         ctx.ring          = mem + (intptr_t)ring_off;
 
-        if (kernel_proc_copyin(sui, &ctx, mem + (intptr_t)ctx_off, sizeof ctx) != 0) {
+        if (copyin_fallback(sui, &ctx, mem + (intptr_t)ctx_off, sizeof ctx) != 0) {
             L("copyin ctx failed");
             result = -3;
             goto detach;
@@ -1000,13 +1023,20 @@ int sui_inject(pid_t *shellui_pid_out, intptr_t *ring_addr_out,
         struct sui_ring ring_init;
         memset(&ring_init, 0, sizeof ring_init);
         ring_init.volume = 60;
-        if (kernel_proc_copyin(sui, &ring_init, mem + (intptr_t)ring_off, sizeof ring_init) != 0) {
+        if (copyin_fallback(sui, &ring_init, mem + (intptr_t)ring_off, sizeof ring_init) != 0) {
             L("copyin ring failed");
             result = -3;
             goto detach;
         }
 
-        // 9. Create thread: pthread_create(&tid, NULL, stub, ctx_ptr)
+        // 9. Now make executable — after all copies are done
+        int mprot_rc = kernel_mprotect(sui, mem, total, PROT_READ | PROT_WRITE | PROT_EXEC);
+        L("mprotect RWX: %d", mprot_rc);
+        if (mprot_rc != 0) {
+            L("WARNING: mprotect to RWX failed (%d), stub may not execute", mprot_rc);
+        }
+
+        // 10. Create thread: pthread_create(&tid, NULL, stub, ctx_ptr)
         intptr_t tid_addr = mem + (intptr_t)ring_off + (intptr_t)sizeof(struct sui_ring);
         intptr_t stub_addr = mem;
         intptr_t ctx_addr = mem + (intptr_t)ctx_off;
@@ -1026,7 +1056,7 @@ int sui_inject(pid_t *shellui_pid_out, intptr_t *ring_addr_out,
         }
         L("audio thread created in SceShellUI");
 
-        // 10. Inject overlay ELF (optional — non-fatal if it fails)
+        // 11. Inject overlay ELF (optional — non-fatal if it fails)
         intptr_t ov_addr = 0;
 #if !defined(NO_OVERLAY)
         {

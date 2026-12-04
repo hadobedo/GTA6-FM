@@ -357,6 +357,8 @@ int game_add_custom(void) {
 
 // ---- D5: UI entry patching (name in wheel) ----
 
+#define ICON_DONOR 0x914C61B6u
+
 static void game_ui_entry(void) {
     if (!g_obj) return;
     uint64_t tab = 0; uint16_t cnt = 0; uint32_t wheel = 0;
@@ -371,16 +373,44 @@ static void game_ui_entry(void) {
             L("game_ui: station fd094486 on wheel (index %u): skip", i); return;
         }
     }
+    uint64_t donor_icon = 0;
+    int donor_on_wheel = 0;
     for (int i = 0; i < cnt; i++) {
         uint32_t h; memcpy(&h, t + i * 0x18, 4);
-        if (h == RC_HASH) { L("game_ui: Custom entry already present"); return; }
+        if (h == ICON_DONOR) { memcpy(&donor_icon, t + i * 0x18 + 8, 8); break; }
     }
+    if (donor_icon) {
+        for (uint32_t i = 0; i < wheel; i++) {
+            uint64_t as = 0; uint32_t h = 0;
+            if (list[i] && !rd(list[i] + ST_ASSET, &as, 8) && as && !rd(as + 8, &h, 4) && h == ICON_DONOR)
+                { donor_on_wheel = 1; donor_icon = 0; break; }
+        }
+    }
+
+    for (int i = 0; i < cnt; i++) {
+        uint32_t h; memcpy(&h, t + i * 0x18, 4);
+        if (h == RC_HASH) {
+            uint64_t cur_icon = 0;
+            memcpy(&cur_icon, t + i * 0x18 + 8, 8);
+            if (donor_icon && cur_icon != donor_icon) {
+                int r = wr(tab + (uint64_t)i * 0x18 + 8, &donor_icon, 8);
+                L("game_ui: icon updated on existing entry %d (rc %d)", i, r);
+            } else {
+                L("game_ui: Custom entry already present, icon %s", cur_icon ? "ok" : "none");
+            }
+            return;
+        }
+    }
+
     for (int i = 0; i < cnt; i++) {
         uint32_t h; memcpy(&h, t + i * 0x18, 4);
         if (h != 0xFD094486u) continue;
         uint32_t ne[4] = { RC_HASH, 0xFD094486u, 0, 0 };
         int r = wr(tab + (uint64_t)i * 0x18, ne, 16);
-        L("game_ui: entry %d patched (rc %d)", i, r);
+        if (donor_icon)
+            r |= wr(tab + (uint64_t)i * 0x18 + 8, &donor_icon, 8);
+        L("game_ui: entry %d patched, icon %s (rc %d)", i,
+          donor_icon ? "donor" : (donor_on_wheel ? "none (donor on wheel)" : "none"), r);
         return;
     }
     L("game_ui: fd094486 not found in table");
