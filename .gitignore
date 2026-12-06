@@ -1,4 +1,5 @@
 *.elf
+!release/*.elf
 *.o
 *.d
 icon.png

@@ -1,0 +1,19 @@
+# GTA6-FM Theme: Cassette
+# Warm brown and tan — 80s mixtape energy
+name=Cassette
+panel=35,25,15,215
+accent=210,180,140,255
+sel_bg=210,180,140,50
+title=255,240,215,245
+label=170,155,135,200
+value=225,210,190,220
+sel_label=255,245,225,245
+sel_value=230,190,130,255
+divider=90,70,45,130
+np_label=210,180,140,185
+np_text=200,185,165,215
+np_dim=150,135,115,170
+credit=90,75,55,140
+corner=10
+stripe=1
+style=bar

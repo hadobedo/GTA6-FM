@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <signal.h>
 #include <unistd.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
@@ -79,22 +80,55 @@ static void quit_old_service(void) {
     close(s);
 }
 
+static void kill_old_svc(void (*log)(const char *)) {
+    int pid = 0;
+    FILE *f = fopen("/data/gta6-fm/svc.pid", "r");
+    if (f) { fscanf(f, "%d", &pid); fclose(f); }
+    if (pid > 0 && kill(pid, 0) == 0) {
+        char m[80]; snprintf(m, sizeof m, "killing old svc pid %d", pid);
+        if (log) log(m);
+        kill(pid, 9);
+        for (int i = 0; i < 20; i++) {
+            usleep(200000);
+            if (kill(pid, 0) != 0) break;
+            kill(pid, 9);
+        }
+    }
+    unlink("/data/gta6-fm/svc.pid");
+}
+
 int vr_inject_service(void (*log)(const char *)) {
+    kill_old_svc(log);
     if (vr_service_alive(300)) {
         if (log) log("old speaker service found, sending QUIT");
         quit_old_service();
         usleep(2000000);
+        kill_old_svc(log);
     }
     size_t sz = (size_t)(vr_svc_elf_end - vr_svc_elf_start);
-    char m[96];
-    snprintf(m, sizeof m, "starting speaker service via loader (%zu bytes)", sz);
-    if (log) log(m);
-    if (to_loader(vr_svc_elf_start, sz)) {
-        if (log) log("loader not reachable");
-        return -1;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        char m[96];
+        snprintf(m, sizeof m, "starting speaker service via loader (%zu bytes, attempt %d)", sz, attempt + 1);
+        if (log) log(m);
+        if (to_loader(vr_svc_elf_start, sz)) {
+            if (log) log("loader not reachable");
+            if (attempt == 1) return -1;
+            usleep(1000000);
+            continue;
+        }
+        if (log) log("service ELF sent to loader");
+        for (int i = 0; i < 30; i++) {
+            if (vr_service_alive(200)) {
+                if (log) log("speaker service started");
+                return 2;
+            }
+        }
+        if (attempt == 0) {
+            if (log) log("service sent but no PONG, retrying...");
+            quit_old_service();
+            usleep(1000000);
+        }
     }
-    if (log) log("service ELF sent to loader");
-    for (int i = 0; i < 30; i++) if (vr_service_alive(200)) { if (log) log("speaker service started (fresh)"); return 2; }
-    if (log) log("service sent but no PONG yet");
+    if (log) log("service sent but no PONG after retries (continuing anyway)");
     return 2;
 }

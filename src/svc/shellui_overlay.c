@@ -184,6 +184,10 @@ void *overlay_main(void *arg) {
     MonoMethod *get_root = root_prop ? mono_property_get_get_method(root_prop) : 0;
     MonoMethod *append = mono_class_get_method_from_name(
         widget_cls, "AppendChild", 1);
+    MonoMethod *find_child = mono_class_get_method_from_name(
+        widget_cls, "FindChildByName", 1);
+    MonoMethod *remove_child = mono_class_get_method_from_name(
+        widget_cls, "RemoveChild", 1);
     if (!find_scene || !get_root || !append) {
         a->stage = -5; return 0;
     }
@@ -192,9 +196,17 @@ void *overlay_main(void *arg) {
     uint32_t panel_handle = 0;
     uint32_t label_handle = 0;
     uint32_t hdr_handle = 0;
+    uint32_t menu_panel_handle = 0;
+    uint32_t menu_label_handle = 0;
     int created = 0;
     char prev_text[64];
     ol_memset(prev_text, 0, sizeof prev_text);
+    char prev_menu[512];
+    ol_memset(prev_menu, 0, sizeof prev_menu);
+    int prev_menu_vis = 0;
+    uint32_t last_hb = 0;
+    int stale_count = 0;
+    int hidden_by_timeout = 0;
 
     a->stage = 10;
 
@@ -215,6 +227,20 @@ void *overlay_main(void *arg) {
                     ? ((MonoObject*(*)(MonoObject*))fn_root)(scene) : 0;
 
                 if (root) {
+                    /* remove stale widgets from previous injection */
+                    if (find_child && remove_child) {
+                        const char *old_names[] = {"vi_np_bg", "vi_menu_bg"};
+                        for (int i = 0; i < 2; i++) {
+                            MonoString *ns = mono_string_new(ad, old_names[i]);
+                            void *fa[1] = { ns };
+                            MonoObject *old = mono_runtime_invoke(find_child, root, fa, 0);
+                            if (old) {
+                                void *ra[1] = { old };
+                                mono_runtime_invoke(remove_child, root, ra, 0);
+                            }
+                        }
+                    }
+
                     /* top-center badge */
                     MonoObject *pnl = mono_object_new(ad, panel_cls);
                     if (pnl) {
@@ -231,6 +257,7 @@ void *overlay_main(void *arg) {
                         if (bg) set_prop_object(panel_cls, pnl, "BackgroundColor", bg);
 
                         set_prop_direct_int(panel_cls, pnl, "Visible", 0);
+                        set_prop_direct_int(panel_cls, pnl, "PositionType", 1);
 
                         void *pnl_args[1] = { pnl };
                         mono_runtime_invoke(append, root, pnl_args, 0);
@@ -286,41 +313,139 @@ void *overlay_main(void *arg) {
                             void *lbl_args[1] = { lbl };
                             mono_runtime_invoke(append, pnl, lbl_args, 0);
                             label_handle = mono_gchandle_new(lbl, 0);
-                            created = 1;
-                            a->stage = 20;
                         }
                     }
+
+                    /* menu panel — centered, larger, more opaque */
+                    MonoObject *mpnl = mono_object_new(ad, panel_cls);
+                    if (mpnl) {
+                        mono_runtime_object_init(mpnl);
+                        set_prop_direct_str(panel_cls, mpnl, "Name",
+                                            mono_string_new(ad, "vi_menu_bg"));
+                        set_prop_direct_float(panel_cls, mpnl, "X", 660.0f);
+                        set_prop_direct_float(panel_cls, mpnl, "Y", 100.0f);
+                        set_prop_direct_float(panel_cls, mpnl, "Width", 600.0f);
+                        set_prop_direct_float(panel_cls, mpnl, "Height", 400.0f);
+                        MonoObject *mbg = make_color(ad, pui,
+                            0.05f, 0.05f, 0.1f, 0.88f);
+                        if (mbg) set_prop_object(panel_cls, mpnl,
+                                                 "BackgroundColor", mbg);
+                        set_prop_direct_int(panel_cls, mpnl, "Visible", 0);
+                        set_prop_direct_int(panel_cls, mpnl, "PositionType", 1);
+
+                        void *mpnl_args[1] = { mpnl };
+                        mono_runtime_invoke(append, root, mpnl_args, 0);
+                        menu_panel_handle = mono_gchandle_new(mpnl, 0);
+
+                        MonoObject *mlbl = mono_object_new(ad, label_cls);
+                        if (mlbl) {
+                            mono_runtime_object_init(mlbl);
+                            MonoObject *mfont = make_font(ad, pui, 22);
+                            MonoObject *mcolor = make_color(ad, pui,
+                                1.0f, 1.0f, 1.0f, 0.95f);
+                            set_prop_direct_str(label_cls, mlbl, "Name",
+                                mono_string_new(ad, "vi_menu_lbl"));
+                            set_prop_direct_float(label_cls, mlbl, "X", 30.0f);
+                            set_prop_direct_float(label_cls, mlbl, "Y", 20.0f);
+                            set_prop_direct_float(label_cls, mlbl, "Width", 540.0f);
+                            set_prop_direct_int(label_cls, mlbl,
+                                "NumberOfLines", 12);
+                            set_prop_direct_int(label_cls, mlbl,
+                                "FitHeightToText", 1);
+                            if (mfont) set_prop_object(label_cls, mlbl,
+                                                       "Font", mfont);
+                            if (mcolor) set_prop_object(label_cls, mlbl,
+                                                        "TextColor", mcolor);
+                            set_prop_direct_str(label_cls, mlbl, "Text",
+                                mono_string_new(ad, ""));
+                            void *mlbl_args[1] = { mlbl };
+                            mono_runtime_invoke(append, mpnl, mlbl_args, 0);
+                            menu_label_handle = mono_gchandle_new(mlbl, 0);
+                        }
+                    }
+                    created = 1;
+                    a->stage = 20;
                 }
             }
         }
 
-        /* update text; stay visible while text is set, hide when cleared */
         if (created) {
+            uint32_t hb = a->heartbeat;
+            if (hb != last_hb) {
+                last_hb = hb;
+                stale_count = 0;
+                if (hidden_by_timeout) hidden_by_timeout = 0;
+            } else {
+                stale_count++;
+                if (stale_count >= 600 && !hidden_by_timeout) {
+                    hidden_by_timeout = 1;
+                    MonoObject *pnl = mono_gchandle_get_target(panel_handle);
+                    MonoObject *menu_pnl = menu_panel_handle
+                        ? mono_gchandle_get_target(menu_panel_handle) : 0;
+                    if (pnl) set_prop_direct_int(panel_cls, pnl, "Visible", 0);
+                    if (menu_pnl) set_prop_direct_int(panel_cls, menu_pnl, "Visible", 0);
+                    prev_text[0] = 0;
+                    prev_menu_vis = 0;
+                    usleep(200000);
+                    continue;
+                }
+            }
+            if (hidden_by_timeout) { usleep(500000); continue; }
+
             MonoObject *pnl = mono_gchandle_get_target(panel_handle);
             MonoObject *lbl = mono_gchandle_get_target(label_handle);
+            MonoObject *menu_pnl = menu_panel_handle
+                ? mono_gchandle_get_target(menu_panel_handle) : 0;
+            MonoObject *menu_lbl = menu_label_handle
+                ? mono_gchandle_get_target(menu_label_handle) : 0;
 
-            if (lbl && a->text[0]) {
-                char cur[64];
-                ol_memcpy(cur, (const void *)a->text, 64);
-                cur[63] = 0;
-                if (ol_strcmp(cur, prev_text)) {
-                    set_prop_direct_str(label_cls, lbl, "Text",
-                                        mono_string_new(ad, cur));
-                    ol_memcpy(prev_text, cur, 64);
-                    if (pnl) set_prop_direct_int(panel_cls, pnl, "Visible", 1);
+            int vis = a->menu_visible;
+            if (vis != prev_menu_vis) {
+                if (menu_pnl)
+                    set_prop_direct_int(panel_cls, menu_pnl, "Visible", vis);
+                if (pnl && vis)
+                    set_prop_direct_int(panel_cls, pnl, "Visible", 0);
+                prev_menu_vis = vis;
+            }
+
+            if (vis && menu_lbl) {
+                char mcur[512];
+                ol_memcpy(mcur, (const void *)a->menu_text, 512);
+                mcur[511] = 0;
+                if (ol_strcmp(mcur, prev_menu)) {
+                    set_prop_direct_str(label_cls, menu_lbl, "Text",
+                                        mono_string_new(ad, mcur));
+                    ol_memcpy(prev_menu, mcur, 512);
                 }
-            } else if (pnl && prev_text[0]) {
-                set_prop_direct_int(panel_cls, pnl, "Visible", 0);
-                prev_text[0] = 0;
+            }
+
+            if (!vis) {
+                if (lbl && a->text[0]) {
+                    char cur[64];
+                    ol_memcpy(cur, (const void *)a->text, 64);
+                    cur[63] = 0;
+                    if (ol_strcmp(cur, prev_text)) {
+                        set_prop_direct_str(label_cls, lbl, "Text",
+                                            mono_string_new(ad, cur));
+                        ol_memcpy(prev_text, cur, 64);
+                        if (pnl)
+                            set_prop_direct_int(panel_cls, pnl, "Visible", 1);
+                    }
+                } else if (pnl && prev_text[0]) {
+                    set_prop_direct_int(panel_cls, pnl, "Visible", 0);
+                    prev_text[0] = 0;
+                }
             }
         }
 
-        usleep(500000);
+        usleep(50000);
     }
 
     if (panel_handle) mono_gchandle_free(panel_handle);
     if (label_handle) mono_gchandle_free(label_handle);
     if (hdr_handle) mono_gchandle_free(hdr_handle);
+    if (menu_panel_handle) mono_gchandle_free(menu_panel_handle);
+    if (menu_label_handle) mono_gchandle_free(menu_label_handle);
     return 0;
 }
 

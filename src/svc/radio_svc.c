@@ -25,6 +25,7 @@
 #include <arpa/inet.h>
 #include <ps5/kernel.h>
 #include "shellui_inject.h"
+#include "shellui_overlay.h"
 
 #define VR_PORT     9110
 #define VR_LOG_PORT 9119
@@ -82,9 +83,11 @@ static int      g_sui_mode;        // 1 = ShellUI injection active
 static pid_t    g_sui_pid;         // SceShellUI PID
 static intptr_t g_sui_ring_addr;   // ring buffer address in ShellUI
 static intptr_t g_sui_overlay_addr;
+static uint32_t g_overlay_hb;      // heartbeat counter for overlay timeout
 static volatile int g_volume = 70;
 static uint32_t g_born;
 static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_kmx = PTHREAD_MUTEX_INITIALIZER;  /* serializes kernel_proc_copy* */
 
 static uint32_t ring_count(void) { return (g_wr - g_rd + RING_FRAMES) % RING_FRAMES; }
 static void ring_put(const int16_t *s, int frames) {
@@ -107,18 +110,22 @@ static double mono_now(void) {
 static int sui_write_grain(const int16_t *pcm) {
     uint32_t wr, rd;
     intptr_t base = g_sui_ring_addr;
+    pthread_mutex_lock(&g_kmx);
     kernel_proc_copyout(g_sui_pid, base + 0, &wr, 4);
     kernel_proc_copyout(g_sui_pid, base + 4, &rd, 4);
     uint32_t next = (wr + 1) % SUI_RING_SLOTS;
-    if (next == rd) return -1;  // full
+    if (next == rd) { pthread_mutex_unlock(&g_kmx); return -1; }
     intptr_t pcm_off = base + 32 + (intptr_t)wr * SUI_RING_SAMPLES * 2;
     kernel_proc_copyin(g_sui_pid, pcm, pcm_off, SUI_GRAIN * 2 * sizeof(int16_t));
-    kernel_proc_copyin(g_sui_pid, &next, base + 0, 4);  // update wr
+    kernel_proc_copyin(g_sui_pid, &next, base + 0, 4);
+    pthread_mutex_unlock(&g_kmx);
     return 0;
 }
 
 static void sui_set_paused(int p) {
+    pthread_mutex_lock(&g_kmx);
     kernel_proc_copyin(g_sui_pid, &p, g_sui_ring_addr + 16, 4);
+    pthread_mutex_unlock(&g_kmx);
 }
 
 static void *player(void *arg) {
@@ -129,7 +136,9 @@ static void *player(void *arg) {
         if (g_quit) {
             if (g_sui_mode) {
                 int one = 1;
+                pthread_mutex_lock(&g_kmx);
                 kernel_proc_copyin(g_sui_pid, &one, g_sui_ring_addr + 8, 4);
+                pthread_mutex_unlock(&g_kmx);
             } else if (tv >= 0) ao_close(tv);
             return NULL;
         }
@@ -182,10 +191,12 @@ static void *player(void *arg) {
             if (g_sui_mode) {
                 uint32_t wr, rd, ok, err;
                 intptr_t base = g_sui_ring_addr;
+                pthread_mutex_lock(&g_kmx);
                 kernel_proc_copyout(g_sui_pid, base + 0, &wr, 4);
                 kernel_proc_copyout(g_sui_pid, base + 4, &rd, 4);
                 kernel_proc_copyout(g_sui_pid, base + 24, &ok, 4);
                 kernel_proc_copyout(g_sui_pid, base + 28, &err, 4);
+                pthread_mutex_unlock(&g_kmx);
                 L("ring: wr=%u rd=%u fill=%u out_ok=%u out_err=%u",
                   wr, rd, (wr - rd + SUI_RING_SLOTS) % SUI_RING_SLOTS, ok, err);
             }
@@ -210,6 +221,8 @@ int main(void) {
     g_log_addr.sin_port = htons(VR_LOG_PORT);
     g_log_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     L("GTA6-FM service starting (pid %d)", (int)getpid());
+    { FILE *pf = fopen("/data/gta6-fm/svc.pid", "w");
+      if (pf) { fprintf(pf, "%d\n", (int)getpid()); fclose(pf); } }
 
     usleep(500 * 1000);
     int (*ao_init)(void) = sprx_sym("libSceAudioOut.sprx", "sceAudioOutInit");
@@ -235,6 +248,21 @@ int main(void) {
         kernel_proc_copyout(g_sui_pid, g_sui_ring_addr + 24, &ok, 4);
         kernel_proc_copyout(g_sui_pid, g_sui_ring_addr + 28, &err, 4);
         L("stub status: handle=%d out_ok=%u out_err=%u", handle, ok, err);
+        if (g_sui_overlay_addr) {
+            int32_t final_stage = 0;
+            for (int i = 0; i < 10; i++) {
+                int32_t stage = 0;
+                kernel_proc_copyout(g_sui_pid, g_sui_overlay_addr +
+                    (intptr_t)__builtin_offsetof(struct overlay_args, stage), &stage, 4);
+                L("overlay stage: %d (probe %d)", stage, i);
+                final_stage = stage;
+                if (stage >= 20 || stage < 0) break;
+                usleep(500000);
+            }
+            FILE *sf = fopen("/data/gta6-fm/ov_stage.txt", "w");
+            if (sf) { fprintf(sf, "stage=%d ov_addr=%lx sui=%d\n",
+                final_stage, (unsigned long)g_sui_overlay_addr, (int)g_sui_pid); fclose(sf); }
+        }
     } else {
         L("ShellUI injection failed (%d), falling back to local audio", sir);
         if (usr_init) { int r = usr_init(NULL); L("sceUserServiceInitialize -> %d", r); }
@@ -245,6 +273,9 @@ int main(void) {
     g_ring = calloc(RING_FRAMES * 2, sizeof(int16_t));
 
     int s = socket(AF_INET, SOCK_DGRAM, 0);
+    { int one = 1;
+      setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+      setsockopt(s, SOL_SOCKET, 0x0200/*SO_REUSEPORT*/, &one, sizeof one); }
     int big = 4 * 1024 * 1024;
     setsockopt(s, SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
     struct sockaddr_in me;
@@ -274,17 +305,32 @@ int main(void) {
     pthread_create(&th, NULL, player, NULL);
 
     static uint8_t buf[65536];
+    uint32_t rx_total = 0, rx_pcm = 0, rx_ping = 0, hb_tick = 0;
     for (;;) {
-        if (g_quit) {                          // never return from main inside ShellUI: idle forever
+        if (g_quit) {
+            close(s);
+            L("socket closed, waiting for player thread");
+            if (g_sui_mode && g_sui_overlay_addr) {
+                int one = 1;
+                pthread_mutex_lock(&g_kmx);
+                kernel_proc_copyin(g_sui_pid, &one,
+                    g_sui_overlay_addr + (intptr_t)__builtin_offsetof(struct overlay_args, quit), 4);
+                pthread_mutex_unlock(&g_kmx);
+                L("signaled overlay quit");
+            }
             pthread_join(th, NULL);
             L("handed over to a newer copy - idle");
-            close(s);
             for (;;) sleep(3600);
         }
         struct sockaddr_in from;
         socklen_t fl = sizeof from;
         ssize_t n = recvfrom(s, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
+        hb_tick++;
+        if ((hb_tick % 500) == 0)
+            L("heartbeat: rx=%u pcm=%u ping=%u playing=%d paused=%d ring=%u",
+              rx_total, rx_pcm, rx_ping, g_playing, g_paused, ring_count());
         if (n < (ssize_t)sizeof(struct vr_hdr)) continue;
+        rx_total++;
         struct vr_hdr *h = (struct vr_hdr *)buf;
         if (memcmp(h->magic, "VRAD", 4)) continue;
         switch (h->type) {
@@ -300,6 +346,7 @@ int main(void) {
             break;
         case 2:  // PCM stereo
             ring_put((const int16_t *)(buf + sizeof *h), (int)((n - (ssize_t)sizeof *h) / 4));
+            rx_pcm++;
             break;
         case 3:  // END
             g_end = 1;
@@ -309,6 +356,7 @@ int main(void) {
             char r[64];
             int m = snprintf(r, sizeof r, "PONG %u %d %d %u", ring_count(), g_playing ? (g_paused ? 2 : 1) : 0, g_volume, g_born);
             sendto(s, r, m, 0, (struct sockaddr *)&from, fl);
+            rx_ping++;
             break;
         }
         case 5:  // VOLUME
@@ -332,7 +380,37 @@ int main(void) {
             L("QUIT received");
             g_quit = 1;
             break;
-        case 10: break;
+        case 10:
+            if (g_sui_mode && g_sui_overlay_addr && n >= (ssize_t)sizeof *h + 64) {
+                pthread_mutex_lock(&g_kmx);
+                kernel_proc_copyin(g_sui_pid, buf + sizeof *h,
+                    g_sui_overlay_addr + (intptr_t)__builtin_offsetof(struct overlay_args, text), 64);
+                g_overlay_hb++;
+                kernel_proc_copyin(g_sui_pid, &g_overlay_hb,
+                    g_sui_overlay_addr + (intptr_t)__builtin_offsetof(struct overlay_args, heartbeat), 4);
+                pthread_mutex_unlock(&g_kmx);
+            }
+            break;
+        case 11:
+            if (g_sui_mode && g_sui_overlay_addr && n >= (ssize_t)sizeof *h + 4) {
+                int32_t vis; memcpy(&vis, buf + sizeof *h, 4);
+                pthread_mutex_lock(&g_kmx);
+                kernel_proc_copyin(g_sui_pid, &vis,
+                    g_sui_overlay_addr + (intptr_t)__builtin_offsetof(struct overlay_args, menu_visible), 4);
+                if (n > (ssize_t)sizeof *h + 4) {
+                    size_t tlen = (size_t)(n - (ssize_t)sizeof *h - 4);
+                    if (tlen > 511) tlen = 511;
+                    char tmp[512]; memset(tmp, 0, sizeof tmp);
+                    memcpy(tmp, buf + sizeof *h + 4, tlen);
+                    kernel_proc_copyin(g_sui_pid, tmp,
+                        g_sui_overlay_addr + (intptr_t)__builtin_offsetof(struct overlay_args, menu_text), 512);
+                }
+                g_overlay_hb++;
+                kernel_proc_copyin(g_sui_pid, &g_overlay_hb,
+                    g_sui_overlay_addr + (intptr_t)__builtin_offsetof(struct overlay_args, heartbeat), 4);
+                pthread_mutex_unlock(&g_kmx);
+            }
+            break;
         }
     }
     return 0;

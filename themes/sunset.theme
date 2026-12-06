@@ -1,0 +1,20 @@
+# GTA6-FM Theme: Sunset
+# Dark warm tones with orange-gold accent
+name=Sunset
+panel=25,15,10,215
+accent=255,140,20,255
+sel_bg=255,140,20,45
+title=255,240,220,245
+label=185,165,145,200
+value=235,220,200,220
+sel_label=255,245,230,245
+sel_value=255,160,40,255
+divider=100,70,40,130
+np_label=255,140,20,185
+np_text=210,195,175,215
+np_dim=160,145,125,175
+credit=100,80,60,140
+corner=12
+stripe=1
+style=standard
+eq_bars=1

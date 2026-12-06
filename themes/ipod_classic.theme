@@ -1,0 +1,19 @@
+# GTA6-FM Theme: iPod Classic
+# Silver-blue LCD panel with dark blue selection — retro Apple vibes
+name=iPod Classic
+panel=195,210,230,220
+accent=50,80,140,255
+sel_bg=50,80,140,200
+title=20,30,60,240
+label=40,45,70,200
+value=60,65,90,180
+sel_label=255,255,255,240
+sel_value=255,255,255,220
+divider=120,130,160,140
+np_label=50,80,140,180
+np_text=30,40,70,220
+np_dim=80,90,120,160
+credit=140,150,170,120
+corner=10
+stripe=0
+style=device

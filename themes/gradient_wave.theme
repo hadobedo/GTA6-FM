@@ -1,0 +1,20 @@
+# GTA6-FM Theme: Gradient Wave
+# Deep purple with cyan accent — synthwave pulse
+name=Gradient Wave
+panel=25,10,50,215
+accent=0,210,220,255
+sel_bg=0,200,210,45
+title=240,245,255,245
+label=140,160,200,210
+value=200,215,240,225
+sel_label=255,255,255,245
+sel_value=0,230,240,255
+divider=40,60,120,140
+np_label=0,200,210,185
+np_text=170,195,230,220
+np_dim=120,140,180,175
+credit=50,70,120,150
+corner=14
+stripe=1
+style=compact
+eq_bars=1

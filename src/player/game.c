@@ -7,7 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -16,13 +18,15 @@
 #include <netinet/in.h>
 #include <ps5/kernel.h>
 #include "game.h"
+#include "gpu_overlay.h"
+#include "fm_bridge.h"
 #include "offcave.h"
 #include "skipcave.h"
 
 #define TITLE       "PPSA38500"
 #define PAGE_RVA    0xE7C6000u
 #define PAGE_RVA_ALT 0xE7C3000u   // alternate clone location when MVFG occupies PAGE_RVA
-#define MVFG_MAGIC  0x6765526d36415447ull  // "GTA6mReg" — MVFG reg_shared signature
+#define MVFG_MAGIC  0x6765526d46355350ull  // "PS5FmReg" — MVFG reg_shared signature
 #define ST_SIZE     0x670u
 #define AS_OFF      0x700u
 #define AS_MAX      0x400u
@@ -86,12 +90,15 @@ static int g_cap_installed;
 static uint64_t g_cap_tobj;
 static uint8_t g_cap_site_bak[8];
 static int g_cap_standalone;
+static uint32_t g_cap_cave_rva;
+static uint32_t g_cap_res_rva;
 static uint32_t g_pad_last;
 
 int sceKernelGetAppInfo(int pid, void *info);
 
 static void game_ui_entry(void);
 static void game_cap_install(void);
+static void pad_dmap_resolve(void);
 
 // Coexistence: detected state of other payloads
 static int g_vipatch_detected;    // 1 = VI-Patch is running
@@ -99,16 +106,59 @@ static int g_mvfg_detected;       // 1 = MVFG is running (owns BSS 0xE7C6000+ an
 static int g_ext_custom;          // 1 = Custom station was added by another payload
 static int g_ext_caves;           // 1 = caves already installed by another payload
 
+// MVFG pad masking: write menu_open to MVFG's mh_state so it zeros game input
+#define MH_STATE_ADDR 0xEBC7000ULL
+#define MH_MAGIC      0x38304C4F4E454D4DULL
+#define MH_PAD_GOT_VA (0x400000ULL + 0xa3ea780ULL)
+static int g_mh_menu_off;  // offset of menu_open in mh_state (0 = not found)
+
+// ---- kernel call serialization (exploit path is not thread-safe) ----
+static volatile int g_kern_lock;
+static inline void kern_lock(void)   { while (__sync_lock_test_and_set(&g_kern_lock, 1)) usleep(1); }
+static inline void kern_unlock(void) { __sync_lock_release(&g_kern_lock); }
+
 // ---- helpers ----
 
-static int rd(uint64_t a, void *v, size_t n) { return kernel_proc_copyout(g_pid, (intptr_t)a, v, n); }
+static int rd(uint64_t a, void *v, size_t n) { kern_lock(); int r = kernel_proc_copyout(g_pid, (intptr_t)a, v, n); kern_unlock(); return r; }
 static int wr(uint64_t a, const void *v, size_t n) {
-    if (kernel_proc_copyin(g_pid, (void *)v, (intptr_t)a, n)) return -1;
-    return 0;
+    kern_lock(); int r = kernel_proc_copyin(g_pid, (void *)v, (intptr_t)a, n); kern_unlock();
+    return r ? -1 : 0;
 }
 static uint64_t rq(uint64_t a) { uint64_t v = 0; rd(a, &v, 8); return v; }
 static uint32_t rdw(uint64_t a) { uint32_t v = 0; rd(a, &v, 4); return v; }
 static int grd(uint64_t va, void *dst, size_t n) { return g_pid >= 0 && kernel_proc_copyout(g_pid, (intptr_t)va, dst, n) == 0; }
+
+static void mh_probe(void) {
+    g_mh_menu_off = 0;
+    if (!g_mvfg_detected) return;
+    uint64_t magic = 0;
+    if (rd(g_base + MH_STATE_ADDR - 0x400000, &magic, 8) || magic != MH_MAGIC) {
+        L("mh_probe: magic mismatch %#llx", (unsigned long long)magic);
+        return;
+    }
+    uint64_t padread_got = 0;
+    rd(g_base + MH_PAD_GOT_VA - 0x400000, &padread_got, 8);
+    uint8_t buf[4096];
+    if (rd(g_base + MH_STATE_ADDR - 0x400000, buf, sizeof buf)) return;
+    for (int off = 128; off < 4000; off += 8) {
+        uint64_t v; memcpy(&v, buf + off, 8);
+        if (v == padread_got && padread_got != 0) {
+            uint32_t test = 0;
+            memcpy(&test, buf + off + 20, 4);
+            if (test <= 1) {
+                g_mh_menu_off = off + 20;
+                L("mh_probe: fn_padread at +%d, menu_open at +%d (val=%u)", off, g_mh_menu_off, test);
+                return;
+            }
+        }
+    }
+    L("mh_probe: fn_padread not found in mh_state");
+}
+static void mh_set_menu(int open) {
+    if (!g_mh_menu_off) return;
+    uint32_t v = (uint32_t)open;
+    wr(g_base + MH_STATE_ADDR - 0x400000 + (uint64_t)g_mh_menu_off, &v, 4);
+}
 
 static uint32_t joaat(const char *s) {
     uint32_t h = 0;
@@ -154,6 +204,28 @@ static int prw(uint64_t va, void *buf, size_t len, int w) {
     return 0;
 }
 
+// ---- scan for free bytes in a memory range (via physical access) ----
+
+static int scan_free(uint32_t rva_start, uint32_t rva_end, size_t need, uint32_t *out) {
+    uint8_t buf[4096];
+    int run = 0;
+    uint32_t run_start = 0;
+    for (uint32_t a = rva_start; a < rva_end; ) {
+        size_t chunk = (rva_end - a > sizeof buf) ? sizeof buf : (size_t)(rva_end - a);
+        if (prw(g_base + a, buf, chunk, 0)) { a += (uint32_t)chunk; run = 0; continue; }
+        for (size_t i = 0; i < chunk; i++) {
+            if (buf[i] == 0) {
+                if (run == 0) run_start = a + (uint32_t)i;
+                if (++run >= (int)need) { *out = run_start; return 0; }
+            } else {
+                run = 0;
+            }
+        }
+        a += (uint32_t)chunk;
+    }
+    return -1;
+}
+
 // ---- process finding ----
 
 static int title_of_pid(pid_t pid, char out[16]) {
@@ -183,6 +255,11 @@ pid_t game_find_gta(void) {
 }
 
 pid_t game_get_pid(void) { return g_pid; }
+int game_alive(void) {
+    if (g_pid < 0 || !g_base) return 0;
+    uint32_t v = 0;
+    return grd(g_base, &v, 4) && v != 0;
+}
 
 static int port_busy(int port) {
     int s = socket(AF_INET, SOCK_DGRAM, 0); if (s < 0) return 0;
@@ -206,13 +283,18 @@ int game_init(game_log_fn log) {
     g_clone = g_base + PAGE_RVA;
 
     struct stat sb;
-    if (stat("/data/ps5-fg-mvfg", &sb) == 0 && (sb.st_mode & S_IFDIR)) {
+    if (stat("/data/ps5-fg-auto.pid", &sb) == 0 ||
+        (stat("/data/ps5-lsfg/", &sb) == 0 && (sb.st_mode & S_IFDIR))) {
         g_mvfg_detected = 1;
-        L("game: MVFG detected (/data/ps5-fg-mvfg exists), will hijack station in-place");
+        ov_init(g_base, g_pid);
+        ov_set_log((void (*)(const char *, ...))L);
+        ov_load_themes();
+        L("game: MVFG detected, will hijack station in-place (GPU overlay enabled)");
     }
 
     L("game: GTA VI pid %d, eboot base 0x%llx, clone at 0x%llx",
       (int)g_pid, (unsigned long long)g_base, (unsigned long long)g_clone);
+    mh_probe();
     return 0;
 }
 
@@ -292,8 +374,7 @@ int game_add_custom(void) {
     for (uint32_t k = 12; k + 5 <= AS_MAX; k++)
         if (as[k] == 0x10 && as[k + 2] == 0xa0 && as[k + 3] == 0xaa && as[k + 4] == 0xaa) { alen = k; break; }
 
-    // MVFG mode: hijack the template station in-place (game heap, safe from MVFG)
-    // instead of cloning to BSS which MVFG overwrites
+    // MVFG mode: hijack one idle station in-place
     if (g_mvfg_detected && in_list < 0) {
         uint32_t h = joaat("VIP_RADIO_CUSTOM");
         wr(asset + 8, &h, 4);
@@ -301,7 +382,7 @@ int game_add_custom(void) {
         { uint32_t z = 0; wr(asset + 0x38, &z, 4); }
         { uint32_t m1 = 0xFFFFFFFFu; wr(tpl + 0x624, &m1, 4); }
         g_clone = tpl;
-        L("game_add: MVFG mode — hijacked station at index %d (%llx) as Custom, hash %08x",
+        L("game_add: MVFG — hijacked station index %d (%llx) as Custom, hash %08x",
           tpl_idx, (unsigned long long)tpl, h);
         game_ui_entry();
         return 0;
@@ -424,6 +505,35 @@ static void game_cap_install(void) {
     hexb(CAP_HEX, cave, sizeof cave);
     if (prw(g_base + CAP_SITE, site, 8, 0)) { L("game_cap: site unreadable"); return; }
 
+    uint32_t cave_rva = CAP_CAVE;
+    uint32_t res_rva = CAP_RES;
+    int relocated = 0;
+
+    if (g_mvfg_detected) {
+        uint32_t nc = 0, nr = 0;
+        if (scan_free(0x8F60000u, 0x8F6A000u, 256, &nc) ||
+            scan_free(0xE7B0000u, 0xE7C5500u, 128, &nr)) {
+            L("game_cap: MVFG — no free space for cave relocation");
+            return;
+        }
+        int32_t cave_delta = (int32_t)(CAP_CAVE - nc);
+        int32_t res_delta  = (int32_t)(nr - CAP_RES);
+        static const uint8_t res_offs[] = { 0x1C, 0x23, 0x38, 0x57, 0x9F };
+        static const uint8_t fix_offs[] = { 0x6C, 0xAF };
+        for (int i = 0; i < 5; i++) {
+            int32_t d; memcpy(&d, cave + res_offs[i], 4);
+            d += cave_delta + res_delta;
+            memcpy(cave + res_offs[i], &d, 4);
+        }
+        for (int i = 0; i < 2; i++) {
+            int32_t d; memcpy(&d, cave + fix_offs[i], 4);
+            d += cave_delta;
+            memcpy(cave + fix_offs[i], &d, 4);
+        }
+        cave_rva = nc; res_rva = nr; relocated = 1;
+        L("game_cap: relocated cave %x->%x, res %x->%x", CAP_CAVE, nc, CAP_RES, nr);
+    }
+
     int standalone = memcmp(site, CAP_SITE_PAY, 8) != 0;
     if (standalone) {
         L("game_cap: standalone hook (site not payload names)");
@@ -435,35 +545,38 @@ static void game_cap_install(void) {
         cave[12] = (uint8_t)(miss_off >> 24);
     }
 
-    if (prw(g_base + CAP_CAVE, cur, sizeof cur, 0)) { L("game_cap: cave area unreadable"); return; }
+    if (prw(g_base + cave_rva, cur, sizeof cur, 0)) { L("game_cap: cave area unreadable"); return; }
     for (size_t i = 0; i < sizeof cur; i++) if (cur[i] && cur[i] != cave[i]) { L("game_cap: cave area not free"); return; }
 
     static const uint8_t z[0x80];
-    if (prw(g_base + CAP_RES, (void *)z, sizeof z, 1)) { L("game_cap: CAP_RES zero failed"); return; }
-    if (prw(g_base + CAP_CAVE, cave, sizeof cave, 1)) { L("game_cap: cave write failed"); return; }
+    if (prw(g_base + res_rva, (void *)z, sizeof z, 1)) { L("game_cap: res zero failed"); return; }
+    if (prw(g_base + cave_rva, cave, sizeof cave, 1)) { L("game_cap: cave write failed"); return; }
 
     if (standalone) {
         uint8_t tramp[13];
         memcpy(tramp, site, 8);
         if (site[0] == 0xe8 || site[0] == 0xe9) {
             int32_t orig_off; memcpy(&orig_off, site + 1, 4);
-            int32_t adj = (int32_t)(CAP_SITE - CAP_CAVE - 179);
+            int32_t adj = (int32_t)(CAP_SITE - cave_rva - 179);
             int32_t new_off = orig_off + adj;
             memcpy(tramp + 1, &new_off, 4);
         }
         tramp[8] = 0xe9;
-        int32_t back = (int32_t)((CAP_SITE + 8) - (CAP_CAVE + 179 + 8 + 5));
+        int32_t back = (int32_t)((CAP_SITE + 8) - (cave_rva + 179 + 8 + 5));
         memcpy(tramp + 9, &back, 4);
-        if (prw(g_base + CAP_CAVE + 179, tramp, 13, 1)) { L("game_cap: trampoline write failed"); return; }
+        if (prw(g_base + cave_rva + 179, tramp, 13, 1)) { L("game_cap: trampoline write failed"); return; }
 
         uint8_t jmp[8];
         jmp[0] = 0xe9;
-        int32_t fwd = (int32_t)(CAP_CAVE - (CAP_SITE + 5));
+        int32_t fwd = (int32_t)(cave_rva - (CAP_SITE + 5));
         memcpy(jmp + 1, &fwd, 4);
         jmp[5] = 0x90; jmp[6] = 0x90; jmp[7] = 0x90;
         if (prw(g_base + CAP_SITE, jmp, 8, 1)) { L("game_cap: site hook write failed"); return; }
     } else {
-        if (prw(g_base + CAP_SITE, (void *)(uint8_t[]){ 0xe9, 0xbb, 0x02, 0x00, 0x07, 0x90, 0x90, 0x90 }, 8, 1)) {
+        uint8_t jmp[8] = { 0xe9, 0, 0, 0, 0, 0x90, 0x90, 0x90 };
+        int32_t fwd = (int32_t)(cave_rva - (CAP_SITE + 5));
+        memcpy(jmp + 1, &fwd, 4);
+        if (prw(g_base + CAP_SITE, jmp, 8, 1)) {
             L("game_cap: capture install write failed");
             prw(g_base + CAP_SITE, (void *)CAP_SITE_PAY, 8, 1);
             return;
@@ -472,14 +585,17 @@ static void game_cap_install(void) {
 
     g_cap_installed = 1;
     g_cap_standalone = standalone;
-    L("game_cap: name capture installed (%s)", standalone ? "standalone" : "chained");
+    g_cap_cave_rva = cave_rva;
+    g_cap_res_rva = res_rva;
+    L("game_cap: name capture installed at %x (%s%s)",
+      cave_rva, standalone ? "standalone" : "chained", relocated ? ", relocated" : "");
 }
 
 static void game_cap_poll(void) {
     if (g_cap_installed != 1) return;
     uint32_t hits = 0; uint64_t obj = 0;
-    if (prw(g_base + CAP_RES + 8, &hits, 4, 0) || !hits) return;
-    prw(g_base + CAP_RES, &obj, 8, 0);
+    if (prw(g_base + g_cap_res_rva + 8, &hits, 4, 0) || !hits) return;
+    prw(g_base + g_cap_res_rva, &obj, 8, 0);
 
     // Restore site now that we have the text object — stop the cave from
     // overwriting "Custom" on every lookup so game_update_name can set the title
@@ -522,7 +638,7 @@ void game_update_name(const char *title) {
     if (rd(g_cap_tobj, &vt, 8) || rd(g_cap_tobj + 8, &str, 8) || !str) return;
     if (vt != g_base + 0xA7B7D20u - 0x400000u) return;
 
-    const char *text = (title && title[0]) ? title : "Custom";
+    const char *text = (title && title[0]) ? title : "GTA6-FM";
     size_t tl = strlen(text);
     if (tl > 30) tl = 30;
     char buf[32]; memcpy(buf, text, tl); buf[tl] = 0;
@@ -564,6 +680,7 @@ int game_install_caves(void) {
     if (!g_cr3) { L("game_caves: no page table"); return -1; }
 
     if (g_mvfg_detected) {
+        pad_dmap_resolve();
         L("game_caves: MVFG owns cave region, skipping cave installation");
         L("game_caves: running without silent-audio and radio-off detection");
         game_cap_install();
@@ -639,6 +756,72 @@ cap:
 
 int game_coexist_info(void) { return g_vipatch_detected | (g_mvfg_detected << 1); }
 
+static const struct { uint32_t hash; const char *name; } g_stations[] = {
+    { 0xf60cf1ea, "Custom" },      /* [1] our injected station */
+    { 0xf3992334, "Station 1" },   /* [0] */
+    { 0x5869fb39, "Station 3" },   /* [2] */
+    { 0xe3d4f136, "Station 4" },   /* [3] */
+    { 0xa9a65866, "Station 5" },   /* [4] */
+    { 0xcbc02b72, "Station 6" },   /* [5] */
+    { 0x6c585bec, "Station 7" },   /* [6] */
+    { 0x89290e4e, "Station 8" },   /* [7] */
+    { 0xbd3ee99f, "Station 9" },   /* [8] */
+    { 0xbd4f1e73, "Station 10" },  /* [9] */
+    { 0xef31c3e4, "Station 11" },  /* [10] */
+    { 0x0d1d1def, "Station 12" },  /* [11] */
+    { 0x1e46dd6f, "Station 13" },  /* [12] */
+    { 0x2d31ab60, "Station 14" },  /* [13] */
+    { 0xcbecb4f9, "Station 15" },  /* [14] */
+    { 0x52d5c2c4, "Station 16" },  /* [15] */
+    { 0xcbca9aa8, "Station 17" },  /* [16] */
+    { 0xa7e557a1, "Station 18" },  /* [17] */
+    { 0xf7aa5da0, "Station 19" },  /* [18] */
+    { 0xc93a6878, "Station 20" },  /* [19] */
+    { 0x8aa15692, "Station 21" },  /* [20] */
+    { 0xacbc6409, "Station 22" },  /* [21] */
+    { 0, NULL }
+};
+
+const char *game_station_name(uint32_t hash) {
+    for (int i = 0; g_stations[i].name; i++)
+        if (g_stations[i].hash == hash) return g_stations[i].name;
+    return NULL;
+}
+
+uint32_t game_current_station_hash(void) {
+    if (g_pid < 0 || !g_obj) return 0;
+    uint64_t cur = rq(g_obj + O_CUR);
+    if (!cur) return 0;
+    uint64_t as = 0;
+    if (rd(cur + ST_ASSET, &as, 8) || !as) return 0;
+    uint32_t h = 0;
+    rd(as + 8, &h, 4);
+    return h;
+}
+
+void game_dump_stations(void) {
+    if (!g_obj) return;
+    uint32_t wheel = rdw(g_obj + O_WHEEL);
+    if (!wheel || wheel > 64) return;
+    static uint64_t list[64];
+    if (rd(g_obj + O_LIST, list, 8ull * wheel)) return;
+    L("station-dump: %u stations on wheel", wheel);
+    for (uint32_t i = 0; i < wheel; i++) {
+        if (!list[i]) continue;
+        uint64_t as = 0;
+        if (rd(list[i] + ST_ASSET, &as, 8) || !as) continue;
+        uint32_t h = 0; rd(as + 8, &h, 4);
+        const char *kn = game_station_name(h);
+        L("  [%u] %08x %s", i, h, kn ? kn : "?");
+    }
+}
+
+int game_station_is_custom(void) {
+    if (g_pid < 0 || !g_obj) return -1;
+    uint64_t cur = rq(g_obj + O_CUR);
+    return (cur == g_clone) ? 1 : 0;
+}
+
 void game_cleanup_caves(void) {
     if (g_pid < 0 || !g_cr3) return;
     if (g_ext_caves) { L("game_caves: external caves, skipping cleanup"); return; }
@@ -669,6 +852,7 @@ int game_poll_custom(void) {
     if (g_pid < 0 || !g_obj) return -1;
 
     game_cap_poll();
+
 
     uint64_t veh = rq(g_obj + O_VEH);
     uint64_t f68 = rq(g_obj + O_CUR);
@@ -705,18 +889,515 @@ void game_tune_custom(void) {
     L("game_tune: forced station to Custom");
 }
 
-// ---- R1 + D-pad combos: returns 1 for next, -1 for prev, 0 for nothing ----
+// ---- ScePadData button bits (from fm_bridge pad_buttons) ----
+#define MB_UP    0x10u
+#define MB_RIGHT 0x20u
+#define MB_DOWN  0x40u
+#define MB_LEFT  0x80u
+#define MB_L1    0x400u
+#define MB_R1    0x800u
+#define MB_TRI   0x1000u
+#define MB_CIRC  0x2000u
+#define MB_CROSS 0x4000u
+#define MB_SQR   0x8000u
+#define MB_NAV   (MB_UP|MB_DOWN|MB_LEFT|MB_RIGHT|MB_CROSS|MB_CIRC|MB_L1|MB_R1|MB_TRI|MB_SQR)
+#define MB_COMBO (MB_R1|MB_DOWN)
+
+/* configurable button combos (modifier + trigger) */
+static uint32_t g_btn_menu_mod = MB_R1,  g_btn_menu_trig = MB_DOWN;
+static uint32_t g_btn_pause_mod = MB_R1, g_btn_pause_trig = MB_CIRC;
+static uint32_t g_btn_next_mod = MB_R1,  g_btn_next_trig = MB_RIGHT;
+static uint32_t g_btn_prev_mod = MB_R1,  g_btn_prev_trig = MB_LEFT;
+
+static uint32_t mb_parse(const char *s) {
+    uint32_t b = 0;
+    while (*s) {
+        while (*s == ' ' || *s == '+') s++;
+        if (!strncasecmp(s, "UP", 2))         { b |= MB_UP;    s += 2; }
+        else if (!strncasecmp(s, "DOWN", 4))   { b |= MB_DOWN;  s += 4; }
+        else if (!strncasecmp(s, "LEFT", 4))   { b |= MB_LEFT;  s += 4; }
+        else if (!strncasecmp(s, "RIGHT", 5))  { b |= MB_RIGHT; s += 5; }
+        else if (!strncasecmp(s, "L1", 2))     { b |= MB_L1;    s += 2; }
+        else if (!strncasecmp(s, "R1", 2))     { b |= MB_R1;    s += 2; }
+        else if (!strncasecmp(s, "TRIANGLE", 8)) { b |= MB_TRI;   s += 8; }
+        else if (!strncasecmp(s, "TRI", 3))    { b |= MB_TRI;   s += 3; }
+        else if (!strncasecmp(s, "CIRCLE", 6)) { b |= MB_CIRC;  s += 6; }
+        else if (!strncasecmp(s, "CROSS", 5))  { b |= MB_CROSS; s += 5; }
+        else if (!strncasecmp(s, "SQUARE", 6)) { b |= MB_SQR;   s += 6; }
+        else s++;
+    }
+    return b;
+}
+
+void game_set_button(const char *action, const char *combo) {
+    uint32_t bits = mb_parse(combo);
+    if (!bits) return;
+    uint32_t mod = bits & (MB_L1 | MB_R1);
+    uint32_t trig = bits & ~(MB_L1 | MB_R1);
+    if (!trig) { trig = mod; mod = 0; }
+    if (!strcmp(action, "menu_toggle"))  { g_btn_menu_mod = mod;  g_btn_menu_trig = trig; }
+    else if (!strcmp(action, "pause"))   { g_btn_pause_mod = mod; g_btn_pause_trig = trig; }
+    else if (!strcmp(action, "next"))    { g_btn_next_mod = mod;  g_btn_next_trig = trig; }
+    else if (!strcmp(action, "prev"))    { g_btn_prev_mod = mod;  g_btn_prev_trig = trig; }
+}
+
+static uint32_t bridge_pad_read(void);
+static uint64_t pad_ms(void);
+// ---- configurable next/prev combo (PAD0_HELD) ----
 
 int game_poll_pad(void) {
     if (g_pid < 0) return 0;
     uint32_t h = 0;
     if (rd(g_base + PAD0_HELD, &h, 4)) return 0;
-    int nx = (h & 0x2008) == 0x2008, pv = (h & 0x8008) == 0x8008;
-    int was_nx = (g_pad_last & 0x2008) == 0x2008, was_pv = (g_pad_last & 0x8008) == 0x8008;
+    int nx = (h & 0x2008) == 0x2008;   /* R1(0x8) + Right(0x2000) */
+    int pv = (h & 0x8008) == 0x8008;   /* R1(0x8) + Left(0x8000) */
+    int was_nx = (g_pad_last & 0x2008) == 0x2008;
+    int was_pv = (g_pad_last & 0x8008) == 0x8008;
     g_pad_last = h;
     if (nx && !was_nx) return 1;
     if (pv && !was_pv) return -1;
     return 0;
+}
+
+// ---- Menu pad polling ----
+// Game internal pad bits (PPSA38500):
+#define BT_L2    0x1u
+#define BT_R2    0x2u
+#define BT_L1    0x4u
+#define BT_R1    0x8u
+#define BT_SQR   0x10u
+#define BT_TRI   0x20u
+#define BT_CROSS 0x40u
+#define BT_CIRC  0x80u
+#define BT_UP    0x1000u
+#define BT_RIGHT 0x2000u
+#define BT_DOWN  0x4000u
+#define BT_LEFT  0x8000u
+
+static uint32_t g_menu_prev;
+
+// Fast pad sampler via physical dmap — avoids kernel_proc_copyout syscall overhead.
+// MVFG's altered frame pacing makes PAD0_HELD non-zero for <1ms; a dedicated thread
+// polling via dmap at ~200µs catches presses the 16ms game poll misses.
+static volatile uint32_t g_pad_latch;
+static volatile int      g_fastpad_run;
+static pthread_t         g_fastpad_th;
+#define BT_ALL (BT_L2|BT_R2|BT_L1|BT_R1|BT_SQR|BT_TRI|BT_CROSS|BT_CIRC|BT_UP|BT_RIGHT|BT_DOWN|BT_LEFT)
+
+static intptr_t          g_pad_dmap;    // dmap + physical addr of PAD0_HELD
+static volatile uint32_t g_pad_fprev;
+static volatile int g_pad_suppress; // 1 = zero PAD0_HELD every 200µs (menu open)
+void game_set_pad_suppress(int on) { g_pad_suppress = on; }
+static intptr_t g_pad_dmap2;   /* dmap addr for PAD0_HELD - 0x18 (ScePadData.buttons) */
+
+static void *fastpad_thread(void *arg) {
+    (void)arg;
+    int dmap_retries = 0;
+    if (!g_pad_dmap && g_cr3 && g_dmap && g_base) {
+        uint64_t pa = v2p(g_base + PAD0_HELD, 0);
+        if (pa != (uint64_t)-1) {
+            g_pad_dmap = (intptr_t)(g_dmap + pa);
+            L("fastpad: dmap=%#lx", (unsigned long)g_pad_dmap);
+        }
+        uint64_t pa2 = v2p(g_base + PAD0_HELD - 0x18, 0);
+        if (pa2 != (uint64_t)-1)
+            g_pad_dmap2 = (intptr_t)(g_dmap + pa2);
+    }
+    while (g_fastpad_run) {
+        if (!g_pad_dmap && dmap_retries < 50 && g_cr3 && g_dmap && g_base) {
+            dmap_retries++;
+            uint64_t pa = v2p(g_base + PAD0_HELD, 0);
+            if (pa != (uint64_t)-1) {
+                g_pad_dmap = (intptr_t)(g_dmap + pa);
+                L("fastpad: dmap resolved on retry %d: %#lx", dmap_retries, (unsigned long)g_pad_dmap);
+                uint64_t pa2 = v2p(g_base + PAD0_HELD - 0x18, 0);
+                if (pa2 != (uint64_t)-1)
+                    g_pad_dmap2 = (intptr_t)(g_dmap + pa2);
+            }
+            if (!g_pad_dmap) { usleep(100000); continue; }
+        }
+        uint32_t h = 0;
+        kern_lock();
+        if (g_pad_dmap) {
+            kernel_copyout(g_pad_dmap, &h, 4);
+            if (!h && g_pad_dmap2)
+                kernel_copyout(g_pad_dmap2, &h, 4);
+        } else if (g_pid >= 0 && g_base) {
+            kernel_proc_copyout(g_pid, (intptr_t)(g_base + PAD0_HELD), &h, 4);
+        }
+        kern_unlock();
+        uint32_t rising = (h & BT_ALL) & ~g_pad_fprev;
+        if (rising)
+            __sync_fetch_and_or(&g_pad_latch, rising);
+        g_pad_fprev = h & BT_ALL;
+        if (g_pad_suppress && g_pad_dmap) {
+            kern_lock();
+            if (h & BT_ALL) {
+                uint32_t z = h & ~BT_ALL;
+                kernel_copyin(&z, g_pad_dmap, 4);
+            }
+            if (g_pad_dmap2) {
+                uint32_t sticks = 0x80808080u;
+                kernel_copyin(&sticks, g_pad_dmap2 + 4, 4);
+            }
+            kern_unlock();
+        }
+        usleep(200);
+    }
+    return 0;
+}
+
+/* Bridge-mode suppress thread: only zeros PAD0_HELD at ~500Hz, no reads */
+static volatile int g_suppress_run;
+static pthread_t    g_suppress_th;
+static void *pad_suppress_thread(void *arg) {
+    (void)arg;
+    while (g_suppress_run) {
+        if (g_pad_suppress && g_pad_dmap) {
+            kern_lock();
+            uint32_t z = 0;
+            kernel_copyin(&z, g_pad_dmap, 4);
+            if (g_pad_dmap2) {
+                kernel_copyin(&z, g_pad_dmap2, 4);
+                uint32_t sticks = 0x80808080u;
+                kernel_copyin(&sticks, g_pad_dmap2 + 4, 4);
+            }
+            kern_unlock();
+        }
+        usleep(2000);
+    }
+    return 0;
+}
+
+static void suppress_start(void) {
+    if (g_suppress_run) return;
+    g_suppress_run = 1;
+    pthread_create(&g_suppress_th, 0, pad_suppress_thread, 0);
+}
+
+static void fastpad_start(void) {
+    if (g_fastpad_run) return;
+    g_fastpad_run = 1;
+    g_pad_latch = 0;
+    g_pad_fprev = 0;
+    pthread_create(&g_fastpad_th, 0, fastpad_thread, 0);
+}
+
+static void fastpad_stop(void) {
+    if (!g_fastpad_run) return;
+    g_fastpad_run = 0;
+    pthread_join(g_fastpad_th, 0);
+}
+
+static uint32_t fastpad_consume(void) {
+    return __sync_lock_test_and_set(&g_pad_latch, 0);
+}
+
+static uint64_t pad_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+static int g_bridge_diag_logged;
+static int g_bridge_diag_count;
+static intptr_t g_bridge_dmap;
+
+static void bridge_dmap_resolve(void) {
+    if (g_bridge_dmap || !g_cr3 || !g_dmap || !g_base) return;
+    uint64_t pa = v2p(g_base + FM_BRIDGE_OFF, 0);
+    if (pa != (uint64_t)-1) {
+        g_bridge_dmap = (intptr_t)(g_dmap + pa);
+        L("bridge_dmap: resolved %#lx", (unsigned long)g_bridge_dmap);
+    }
+}
+
+static uint32_t bridge_pad_read(void) {
+    uint64_t magic = 0;
+    int rc;
+    if (g_bridge_dmap) {
+        kern_lock();
+        rc = kernel_copyout(g_bridge_dmap, &magic, 8);
+        kern_unlock();
+    } else {
+        bridge_dmap_resolve();
+        rc = rd(g_base + FM_BRIDGE_OFF, &magic, 8);
+    }
+    if (magic != FM_BRIDGE_MAGIC) {
+        g_bridge_diag_count++;
+        if (g_bridge_diag_count <= 1 || (g_bridge_diag_count % 500) == 0) {
+            L("bridge_pad_read: FAIL #%d rd=%d magic=%#llx addr=%#llx pid=%d",
+              g_bridge_diag_count, rc, (unsigned long long)magic,
+              (unsigned long long)(g_base + FM_BRIDGE_OFF), (int)g_pid);
+        }
+        return 0;
+    }
+    if (!g_bridge_diag_logged) {
+        g_bridge_diag_logged = 1;
+        L("bridge_pad_read: OK after %d fails, magic=%#llx dmap=%#lx", g_bridge_diag_count,
+          (unsigned long long)magic, (unsigned long)g_bridge_dmap);
+        if (!g_mh_menu_off) mh_probe();
+        pad_dmap_resolve();
+    }
+    uint32_t btn = 0;
+    if (g_bridge_dmap) {
+        kern_lock();
+        kernel_copyout(g_bridge_dmap + __builtin_offsetof(struct fm_bridge, pad_buttons), &btn, 4);
+        kern_unlock();
+    } else {
+        rd(g_base + FM_BRIDGE_OFF + __builtin_offsetof(struct fm_bridge, pad_buttons), &btn, 4);
+    }
+    return btn;
+}
+
+uint32_t bridge_pad_read_raw(void) { return bridge_pad_read(); }
+
+uint32_t game_pad_read_direct(void) {
+    uint32_t h = 0;
+    if (g_pad_dmap) {
+        kern_lock();
+        kernel_copyout(g_pad_dmap, &h, 4);
+        kern_unlock();
+    } else if (g_pad_dmap2) {
+        kern_lock();
+        kernel_copyout(g_pad_dmap2, &h, 4);
+        kern_unlock();
+    } else if (g_pid >= 0 && g_base) {
+        rd(g_base + PAD0_HELD, &h, 4);
+    }
+    /* convert BT_ (ScePad) to MB_ (bridge) format */
+    uint32_t mb = 0;
+    if (h & BT_UP)    mb |= MB_UP;
+    if (h & BT_RIGHT) mb |= MB_RIGHT;
+    if (h & BT_DOWN)  mb |= MB_DOWN;
+    if (h & BT_LEFT)  mb |= MB_LEFT;
+    if (h & BT_CROSS) mb |= MB_CROSS;
+    if (h & BT_CIRC)  mb |= MB_CIRC;
+    if (h & BT_TRI)   mb |= MB_TRI;
+    if (h & BT_SQR)   mb |= MB_SQR;
+    if (h & BT_L1)    mb |= MB_L1;
+    if (h & BT_R1)    mb |= MB_R1;
+    return mb;
+}
+
+static void pad_dmap_resolve(void) {
+    if (g_pad_dmap || !g_cr3 || !g_dmap || !g_base) return;
+    uint64_t pa = v2p(g_base + PAD0_HELD, 0);
+    if (pa != (uint64_t)-1) {
+        g_pad_dmap = (intptr_t)(g_dmap + pa);
+        L("pad_dmap: resolved %#lx", (unsigned long)g_pad_dmap);
+    }
+}
+
+int game_has_bridge(void) { return g_mvfg_detected; }
+
+int game_wait_bridge(void) {
+    if (!g_mvfg_detected) return 0;
+    L("game: waiting for MVFG bridge (checking worker log)...");
+    for (int i = 0; i < 120; i++) {
+        FILE *f = fopen("/data/ps5-framegen-logs/ps5-worker.txt", "r");
+        if (f) {
+            char line[256];
+            int found = 0;
+            while (fgets(line, sizeof line, f))
+                if (strstr(line, "fm_bridge at")) { found = 1; break; }
+            fclose(f);
+            if (found) {
+                L("game: MVFG bridge log found after %d.%ds, sleeping 3s for init settle",
+                  i / 2, (i % 2) * 5);
+                sleep(3);
+                return 0;
+            }
+        }
+        usleep(500000);
+    }
+    L("game: MVFG bridge not ready after 60s — proceeding without bridge");
+    return -1;
+}
+void game_kern_lock(void)   { kern_lock(); }
+void game_kern_unlock(void) { kern_unlock(); }
+
+int game_dmap_write(uint64_t va, void *buf, size_t len) {
+    if (!g_cr3 || !g_dmap) return -1;
+    uint8_t *p = buf;
+    while (len) {
+        kern_lock();
+        uint64_t lim = 0, pa = v2p(va, &lim);
+        if (pa == (uint64_t)-1) { kern_unlock(); return -1; }
+        size_t c = (size_t)(lim - pa);
+        if (c > len) c = len;
+        if (!c || lim <= pa) { kern_unlock(); return -1; }
+        int r = kernel_copyin(p, (intptr_t)(g_dmap + pa), c);
+        kern_unlock();
+        if (r) return -1;
+        va += c; p += c; len -= c;
+    }
+    return 0;
+}
+
+int game_menu_poll(int menu_open) {
+    if (g_pid < 0) return GMENU_NONE;
+
+    static uint64_t g_toggle_t;
+    static uint64_t g_menu_grace;
+    static uint64_t g_combo_start;
+    uint64_t now = pad_ms();
+
+    if (g_mvfg_detected) {
+        uint32_t raw = bridge_pad_read();
+        uint32_t btn = raw & MB_NAV;
+        uint32_t edges = btn & ~g_menu_prev;
+        static int g_poll_dbg;
+        g_poll_dbg++;
+        if (g_poll_dbg <= 2 || (g_poll_dbg % 5000) == 0)
+            L("poll: raw=%#x btn=%#x edges=%#x n=%d", raw, btn, edges, g_poll_dbg);
+
+        uint32_t mvfg_open = 0;
+        if (g_bridge_dmap) {
+            kern_lock();
+            kernel_copyout(g_bridge_dmap + __builtin_offsetof(struct fm_bridge, mvfg_menu_open), &mvfg_open, 4);
+            kern_unlock();
+        } else {
+            rd(g_base + FM_BRIDGE_OFF + __builtin_offsetof(struct fm_bridge, mvfg_menu_open), &mvfg_open, 4);
+        }
+
+        /* menu toggle — configurable combo, edge or held >250ms */
+        int mt_all = g_btn_menu_mod | g_btn_menu_trig;
+        int combo_held = (btn & mt_all) == mt_all;
+        /* L1 guard: if the combo doesn't use L1, reject when L1 is also held */
+        int l1_block = !(g_btn_menu_mod & MB_L1) && (btn & MB_L1);
+        if (combo_held && !l1_block) {
+            if (!g_combo_start) g_combo_start = now;
+        } else {
+            g_combo_start = 0;
+        }
+        int combo_edge = (edges & g_btn_menu_trig) && (!g_btn_menu_mod || (btn & g_btn_menu_mod));
+        int combo_long = combo_held && g_combo_start && (now - g_combo_start >= 250);
+        if (!mvfg_open && !l1_block && (combo_edge || combo_long) && now - g_toggle_t >= 500) {
+            g_toggle_t = now;
+            g_combo_start = 0;
+            g_menu_grace = 0;
+            g_menu_prev = btn;
+            return GMENU_TOGGLE;
+        }
+
+        /* quick pause — configurable combo, outside menu only */
+        if (!menu_open && !mvfg_open && g_btn_pause_trig) {
+            int qp_edge = (edges & g_btn_pause_trig) && (!g_btn_pause_mod || (btn & g_btn_pause_mod));
+            if (qp_edge && now - g_toggle_t >= 500) {
+                g_toggle_t = now;
+                g_menu_prev = btn;
+                return GMENU_QUICK_PAUSE;
+            }
+        }
+
+        /* Tell MVFG whether FM's menu is showing so it suppresses game pad */
+        {
+            static int prev_fm_open = -1;
+            int cur = menu_open ? 1 : 0;
+            if (cur != prev_fm_open) {
+                uint32_t val = cur;
+                int wrc;
+                if (g_bridge_dmap) {
+                    kern_lock();
+                    wrc = kernel_copyin(&val, g_bridge_dmap + __builtin_offsetof(struct fm_bridge, fm_menu_open), 4);
+                    kern_unlock();
+                } else {
+                    wrc = wr(g_base + FM_BRIDGE_OFF + __builtin_offsetof(struct fm_bridge, fm_menu_open), &val, 4);
+                }
+                L("fm_menu_open -> %d (wr=%d)", cur, wrc);
+                prev_fm_open = cur;
+            }
+        }
+
+        /* Diagnostic: read PAD0_HELD + bridge fm_menu_open readback while menu open */
+        {
+            static uint64_t last_diag;
+            if (menu_open && now - last_diag >= 500) {
+                last_diag = now;
+                uint32_t pad0 = 0xDEAD, fmo_rb = 0xDEAD, masked_cnt = 0;
+                if (g_pad_dmap) {
+                    kern_lock();
+                    kernel_copyout(g_pad_dmap, &pad0, 4);
+                    kern_unlock();
+                }
+                if (g_bridge_dmap) {
+                    kern_lock();
+                    kernel_copyout(g_bridge_dmap + __builtin_offsetof(struct fm_bridge, fm_menu_open), &fmo_rb, 4);
+                    kern_unlock();
+                }
+                L("DIAG: menu=%d PAD0=%#x fmo_readback=%u btn=%#x", menu_open, pad0, fmo_rb, raw);
+            }
+        }
+
+        if (menu_open) {
+            if (!g_menu_grace) g_menu_grace = now;
+            static uint64_t last_menu_ev;
+            int ev = GMENU_NONE;
+            if (now - g_menu_grace > 200 && now - last_menu_ev > 120) {
+                if (edges & MB_CIRC)       ev = GMENU_CIRCLE;
+                else if (edges & MB_UP)    ev = GMENU_UP;
+                else if (edges & MB_DOWN)  ev = GMENU_DOWN;
+                else if (edges & MB_RIGHT) ev = GMENU_RIGHT;
+                else if (edges & MB_LEFT)  ev = GMENU_LEFT;
+                else if (edges & MB_CROSS) ev = GMENU_CROSS;
+                else if (edges & MB_L1)    ev = GMENU_L1;
+                else if (edges & MB_R1)    ev = GMENU_R1;
+                else if (edges & MB_TRI)   ev = GMENU_TRIANGLE;
+                else if (edges & MB_SQR)   ev = GMENU_SQUARE;
+                if (ev) last_menu_ev = now;
+            }
+            g_menu_prev = btn;
+            return ev;
+        }
+
+        g_menu_prev = btn;
+        return GMENU_NONE;
+    }
+
+    /* Legacy path: fastpad latch from PAD0_HELD (non-MVFG) */
+    if (!g_fastpad_run) fastpad_start();
+
+    g_pad_suppress = menu_open ? 1 : 0;
+
+    #define BT_NAV (BT_UP|BT_DOWN|BT_LEFT|BT_RIGHT|BT_CROSS|BT_CIRC|BT_L1|BT_R1|BT_TRI|BT_SQR)
+    uint32_t latched = g_fastpad_run ? fastpad_consume() : 0;
+    uint32_t h = 0;
+    rd(g_base + PAD0_HELD, &h, 4);
+    uint32_t btn = (h | latched) & BT_NAV;
+    uint32_t edges = btn & ~g_menu_prev;
+
+    /* L1+Right toggle (legacy combo) */
+    if ((edges & BT_RIGHT) && (btn & BT_L1) && now - g_toggle_t >= 2000) {
+        g_toggle_t = now;
+        g_menu_grace = 0;
+        g_menu_prev = btn;
+        return GMENU_TOGGLE;
+    }
+
+    if (menu_open) {
+        if (!g_menu_grace) g_menu_grace = now;
+        static uint64_t last_menu_ev;
+        int ev = GMENU_NONE;
+        if (now - g_menu_grace > 800 && now - last_menu_ev > 300) {
+            if (edges & BT_CIRC)       ev = GMENU_CIRCLE;
+            else if (edges & BT_UP)    ev = GMENU_UP;
+            else if (edges & BT_DOWN)  ev = GMENU_DOWN;
+            else if (edges & BT_RIGHT) ev = GMENU_RIGHT;
+            else if (edges & BT_LEFT)  ev = GMENU_LEFT;
+            else if (edges & BT_CROSS) ev = GMENU_CROSS;
+            else if (edges & BT_L1)   ev = GMENU_L1;
+            else if (edges & BT_R1)   ev = GMENU_R1;
+            else if (edges & BT_TRI)  ev = GMENU_TRIANGLE;
+            else if (edges & BT_SQR)  ev = GMENU_SQUARE;
+            if (ev) last_menu_ev = now;
+        }
+        g_menu_prev = btn;
+        return ev;
+    }
+
+    g_menu_prev = btn;
+    return GMENU_NONE;
 }
 
 // ---- Re-add detection: returns 1 if Custom was removed from the list ----

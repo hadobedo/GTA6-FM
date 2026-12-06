@@ -1,0 +1,20 @@
+# GTA6-FM Theme: Vice Neon
+# Hot pink neon on dark navy — the default Vice City vibe
+name=Vice Neon
+panel=14,10,32,210
+accent=230,50,130,255
+sel_bg=230,50,130,50
+title=255,255,255,245
+label=160,155,185,210
+value=230,230,240,230
+sel_label=255,255,255,245
+sel_value=255,80,160,255
+divider=70,55,110,140
+np_label=230,50,130,190
+np_text=190,185,210,220
+np_dim=140,135,165,180
+credit=80,75,110,150
+corner=14
+stripe=1
+style=standard
+eq_bars=1

@@ -1,0 +1,19 @@
+# GTA6-FM Theme: Vinyl
+# Black and gold — record sleeve aesthetic
+name=Vinyl
+panel=8,8,10,225
+accent=220,180,50,255
+sel_bg=220,180,50,40
+title=230,195,80,245
+label=170,170,175,200
+value=210,210,215,220
+sel_label=255,220,100,245
+sel_value=240,200,60,255
+divider=80,65,20,130
+np_label=220,180,50,185
+np_text=200,200,205,215
+np_dim=145,145,150,170
+credit=80,65,20,140
+corner=12
+stripe=1
+style=vinyl

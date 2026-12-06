@@ -69,3 +69,23 @@ void vr_close(vr_dec *d) {
     }
     free(d);
 }
+
+unsigned long long vr_length(vr_dec *d) {
+    switch (d->kind) {
+    case 1: return (unsigned long long)drmp3_get_pcm_frame_count(&d->mp3);
+    case 2: return (unsigned long long)d->flac->totalPCMFrameCount;
+    case 3: return (unsigned long long)d->wav.totalPCMFrameCount;
+    case 4: return (unsigned long long)stb_vorbis_stream_length_in_samples(d->ogg);
+    }
+    return 0;
+}
+
+int vr_seek(vr_dec *d, unsigned long long frame) {
+    switch (d->kind) {
+    case 1: return drmp3_seek_to_pcm_frame(&d->mp3, frame) ? 0 : -1;
+    case 2: return drflac_seek_to_pcm_frame(d->flac, frame) ? 0 : -1;
+    case 3: return drwav_seek_to_pcm_frame(&d->wav, frame) ? 0 : -1;
+    case 4: return stb_vorbis_seek(d->ogg, (unsigned)frame) ? 0 : -1;
+    }
+    return -1;
+}

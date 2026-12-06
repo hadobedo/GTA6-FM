@@ -1,0 +1,19 @@
+# GTA6-FM Theme: Terminal
+# Black and green — hacker monochrome
+name=Terminal
+panel=5,5,5,230
+accent=0,220,0,255
+sel_bg=0,180,0,50
+title=0,255,0,245
+label=0,180,0,200
+value=0,200,0,220
+sel_label=0,255,0,245
+sel_value=0,255,0,255
+divider=0,60,0,140
+np_label=0,200,0,190
+np_text=0,180,0,210
+np_dim=0,130,0,170
+credit=0,80,0,140
+corner=2
+stripe=0
+style=minimal

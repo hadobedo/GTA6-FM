@@ -33,4 +33,9 @@ struct overlay_args {
     volatile int      quit;
     volatile int      stage;
     char              text[64];
+
+    volatile int      menu_visible;
+    char              menu_text[512];
+
+    volatile uint32_t heartbeat;
 };

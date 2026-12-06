@@ -1,42 +1,77 @@
 <p align="center">
-  <img src="https://img.shields.io/badge/PS5-Jailbreak-blue?style=for-the-badge&logo=playstation&logoColor=white" alt="PS5 Jailbreak">
+  <img src="https://img.shields.io/badge/PS5-Jailbreak_6.02-blue?style=for-the-badge&logo=playstation&logoColor=white" alt="PS5 Jailbreak">
   <img src="https://img.shields.io/badge/GTA_VI-Custom_Radio-orange?style=for-the-badge" alt="GTA VI">
-  <img src="https://img.shields.io/badge/35+-Stations-green?style=for-the-badge" alt="Stations">
+  <img src="https://img.shields.io/badge/MVFG-HDR_Overlay-purple?style=for-the-badge" alt="MVFG">
 </p>
 
-<h1 align="center">GTA6-FM</h1>
+<h1 align="center">GTA6-FM v3.0</h1>
 
 <p align="center">
   <b>Custom internet radio & local music player for GTA VI on jailbroken PS5</b><br>
-  <i>Integrates directly with the game's radio wheel as a playable station</i>
+  <i>Full HDR overlay UI composited into the game via MVFG frame generation</i>
 </p>
 
 ---
 
 ## What It Does
 
-GTA6-FM injects a **Custom** station into GTA VI's radio wheel. Tune in to stream live internet radio or play your own music — with the station name right there in the wheel, controller switching, and auto-pause when you step out of a vehicle.
+GTA6-FM injects a **Custom** station into GTA VI's radio wheel and renders a full interactive overlay directly into the game's HDR frame pipeline via the MVFG mod. Browse your library, manage favorites, view cover art, and control playback — all without leaving the game.
 
 **No game files are modified.** Everything runs in memory and is gone on reboot.
 
 ## Features
 
+### Audio
 | | |
 |---|---|
-| **In-Game Integration** | Adds a "Custom" station to the radio wheel with live station/song names |
-| **Internet Radio** | Stream any HTTP radio station (Icecast, Shoutcast, MP3 streams) |
-| **Local Music** | Play MP3, FLAC, WAV, OGG from internal storage or USB |
-| **Controller Support** | R1 + D-pad Right/Left to switch stations in-game |
-| **Smart Pause** | Auto-pauses when you exit vehicles or switch to another station |
-| **35+ Stations** | Built-in stations across 16 genres — 90s, Rock, Jazz, Hip Hop, Electronic, and more |
-| **Customizable** | Add your own stations via a simple text file |
-| **Remote Control** | UDP command interface for external control |
+| **Local Music** | MP3, FLAC, WAV, OGG from `/data/gta6-fm/` and USB drives |
+| **Internet Radio** | HTTP streams (Icecast, Shoutcast) via `stations.txt` |
+| **M3U Playlists** | Drop `.m3u` files into the data directory |
+| **Loudness Normalization** | Per-track LUFS leveling (default -12 LUFS) |
+| **Band-Limited Resampler** | Windowed-sinc Kaiser resampling to 48 kHz — no aliasing |
+| **Gapless Playback** | Seamless transitions between tracks |
+| **Resume Playback** | Remembers last category and track across restarts |
+
+### HDR GPU Overlay (MVFG Bridge)
+| | |
+|---|---|
+| **Premultiplied RGBA Canvas** | 512x1024, composited into MVFG's render pipeline |
+| **HDR 2:10:10:10 Output** | Native tile-ordered HDR matching the game display |
+| **Now Playing Widget** | Floating mini-display with track info and EQ visualizer |
+| **Three-Tab Menu** | Folders / Tracks / Settings |
+| **Track Browser** | Smooth-scrolling list with cover art, playing indicator (EQ bars), favorite stars |
+| **Cover Art** | Per-track thumbnails, category icons, embedded radio icon |
+| **Themes** | Custom color themes from `/data/gta6-fm/themes/` |
+
+### Game Integration
+| | |
+|---|---|
+| **Radio Wheel** | Custom station in the GTA VI radio wheel with live song names |
+| **Auto-Tune on Entry** | Automatically tunes to Custom when entering a vehicle |
+| **Controller Input** | Full DualSense support through MVFG bridge |
+| **Coexistence** | Game audio and FM audio play simultaneously |
+
+### Controller Mappings
+| Combo | Action |
+|-------|--------|
+| **R1 + Down** | Open / close FM menu |
+| **R1 + Circle** | Pause / Resume |
+| **R1 + Right** | Next track |
+| **R1 + Left** | Previous track |
+| **D-Pad** | Navigate menu and track list |
+| **Cross** | Select / Confirm |
+| **Circle** | Back |
+| **L1 / R1** | Page up / down in track list |
+| **Triangle** | Toggle favorite |
+
+All mappings are configurable in `/data/gta6-fm/buttons.txt`.
 
 ## Quick Start
 
 ### Requirements
 
 - PS5 with jailbreak (goldHEN or equivalent)
+- **Custom MVFG** (`ps5-fg-custom.elf`) — included in `release/`. The standard MVFG does not have the fm_bridge overlay support; GTA6-FM requires this custom build for stable HDR overlay compositing
 - ELF loader on port 9021
 - GTA VI running
 - [PS5 Payload SDK](https://github.com/john-tornblom/ps5-payload-sdk) (for building from source)
@@ -48,18 +83,32 @@ make SDK=/path/to/PS5_PayloadSDK
 make send PS5_IP=<your-ps5-ip>
 ```
 
+### Deploy
+
+Send the custom MVFG **first**, then GTA6-FM:
+
+```bash
+# 1. Send custom MVFG (required — do this before GTA6-FM)
+cat release/ps5-fg-custom.elf | nc -w5 <PS5_IP> 9021
+
+# 2. Send GTA6-FM
+echo 'kill' | nc -w2 -u <PS5_IP> 9112
+sleep 2
+cat release/gta6fm.elf | nc -w5 <PS5_IP> 9021
+```
+
+Pre-built ELFs are in the `release/` folder. Default: PS5 IP `10.0.0.196`, payload port `9021`, control port `9112`.
+
 ### Play
 
 1. Start GTA VI
-2. Send the payload
-3. Get in a vehicle and open the radio wheel
-4. Select **Custom** — you're live
-
-Switch stations with **R1 + D-pad Right/Left**.
+2. Send the payload — wait for "FM injected" notification
+3. Get in a vehicle — FM auto-tunes to Custom and starts playing
+4. Press **R1 + Down** to open the full overlay menu
 
 ## Custom Stations
 
-Upload your own `stations.txt` to `/data/gta6-fm/` via FTP **before** sending the payload:
+Upload `stations.txt` to `/data/gta6-fm/` via FTP (port 2121):
 
 ```
 # One station per line: Name=URL
@@ -102,10 +151,24 @@ Find free stations at [radio-browser.info](https://www.radio-browser.info/).
 
 ## Settings
 
+### In-Overlay Settings Tab
+
+The overlay's Settings tab (D-Pad navigate, Cross to change):
+
+| Setting | Options |
+|---------|---------|
+| **Order** | Shuffle / Sequential |
+| **Theme** | Cycle through installed themes |
+| **Widget** | Show / Hide the now-playing widget |
+| **Refresh** | Rescan music library |
+| **Covers** | Rescan cover art |
+| **About** | Version info |
+
+### Config File
+
 Edit `/data/gta6-fm/radio.txt` (auto-created on first run):
 
 ```
-mode=car           # car = pause on foot / always = play everywhere
 shuffle=1          # 1 = shuffle / 0 = sequential
 volume=35          # 0-100
 ```
@@ -124,7 +187,6 @@ echo "next" | nc -u <ps5-ip> 9112
 | `pause` / `resume` | Pause / resume |
 | `stop` | Stop player |
 | `vol 50` | Set volume |
-| `mode car` / `mode always` | Playback mode |
 | `status` / `diag` | Get info |
 
 ## Local Music
@@ -141,6 +203,10 @@ Upload audio files via FTP to `/data/gta6-fm/` or put them on USB under a `radio
 │  streams &  │               │  "Custom"    │              │  audio stub  │
 │  decodes    │──────────────▶│   station    │              │  48kHz mono  │
 │  audio      │   UDP PCM     │   in wheel   │              │  to speakers │
+│             │               │              │              │              │
+│  renders    │   fm_bridge   │  MVFG reads  │              │              │
+│  overlay ──▶│──────────────▶│  tile buffer │              │              │
+│  (HDR)      │  shared .bss  │  + composites│              │              │
 └─────────────┘               └──────────────┘              └──────────────┘
 ```
 
@@ -150,16 +216,22 @@ Upload audio files via FTP to `/data/gta6-fm/` or put them on USB under a `radio
 4. Launches audio service inside SceShellUI (which has speaker access)
 5. Streams/decodes audio → resamples to 48 kHz → sends to ShellUI stub
 6. Updates radio wheel text with current station/song name
+7. Renders overlay UI into tile-ordered HDR buffer via `fm_bridge` shared memory
+8. MVFG's present thread composites the overlay into every game frame
 
 ## Project Structure
 
 ```
 src/
   player/              Radio player core
-    radio.c            Main loop, playlist, commands, notifications
-    game.c             GTA VI integration (wheel, caves, vehicle, pad)
+    radio.c            Main loop, playlist, commands, resume, notifications
+    game.c             GTA VI integration (radio wheel, caves, vehicle, pad input)
+    gpu_overlay.c      HDR overlay renderer (menu, track browser, widget, themes)
+    cover_art.c        Cover art loader and thumbnail cache
     decoders.c         MP3/FLAC/WAV/OGG (dr_libs + stb_vorbis)
     stream.c           HTTP streaming, ICY metadata, DNS
+    fm_bridge.h        MVFG shared-memory bridge struct definition
+    radio_icon_png.h   Embedded radio icon (auto-generated C byte array)
   svc/                 Audio service
     radio_svc.c        Speaker service (runs inside SceShellUI)
     shellui_inject.c   ShellUI code injection + audio stub
@@ -215,12 +287,21 @@ Stations discovered via [radio-browser.info](https://www.radio-browser.info/). A
 
 ## Credits
 
+- **MVFG** — Frame generation mod providing the HDR overlay bridge, tile-ordered compositing pipeline, shared-memory input forwarding, and double-buffered render surface. GTA6-FM's entire overlay UI is composited through MVFG's present thread
 - **[VI-Patch](https://github.com/ZiZc3/VI-Patch)** by ZiZc3 — Radio wheel injection, code caves, vehicle detection, name capture, and game integration architecture. GTA6-FM's game integration is built on VI-Patch's reverse engineering of GTA VI's radio system (PPSA38500 v01.002.001)
-- [dr_libs](https://github.com/mackron/dr_libs) — MP3, FLAC, WAV decoding (David Reid)
-- [stb_vorbis](https://github.com/nothings/stb) — OGG Vorbis decoding (Sean Barrett)
-- [PS5 Payload SDK](https://github.com/john-tornblom/ps5-payload-sdk) — John Tornblom
+- [dr_libs](https://github.com/mackron/dr_libs) by David Reid — MP3, FLAC, WAV decoding (public domain / MIT-0)
+- [stb_vorbis, stb_image, stb_truetype](https://github.com/nothings/stb) by Sean Barrett — OGG Vorbis decoding, image loading, font rendering (public domain)
+- [PS5 Payload SDK](https://github.com/john-tornblom/ps5-payload-sdk) by John Tornblom
 - PS5 jailbreak & homebrew community
 
 ## License
 
 Provided as-is for educational and personal use on jailbroken PS5 consoles.
+
+### Third-Party Licenses
+
+| Library | License | Author |
+|---------|---------|--------|
+| dr_mp3, dr_flac, dr_wav | Public domain / MIT-0 | David Reid |
+| stb_vorbis, stb_image, stb_truetype | Public domain (Unlicense) | Sean Barrett |
+| PS5 Payload SDK | ISC | John Tornblom |

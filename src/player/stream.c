@@ -309,8 +309,15 @@ static size_t mp3_read_cb(void *ud, void *out, size_t bytes) {
     uint8_t *p = out;
     while (total < bytes) {
         pthread_mutex_lock(&s->rmx);
-        while (rb_avail(s) == 0 && s->alive)
-            pthread_cond_wait(&s->rcv, &s->rmx);
+        while (rb_avail(s) == 0 && s->alive) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 5;
+            if (pthread_cond_timedwait(&s->rcv, &s->rmx, &ts) != 0) {
+                pthread_mutex_unlock(&s->rmx);
+                return total;
+            }
+        }
         int n = rb_read_locked(s, p + total, (int)(bytes - total));
         pthread_mutex_unlock(&s->rmx);
         if (n <= 0 && !s->alive) break;

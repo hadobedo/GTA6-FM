@@ -1,0 +1,19 @@
+# GTA6-FM Theme: Minimal
+# Near-transparent dark, clean white text
+name=Minimal
+panel=10,10,12,190
+accent=255,255,255,180
+sel_bg=255,255,255,25
+title=255,255,255,230
+label=160,160,165,190
+value=210,210,215,210
+sel_label=255,255,255,240
+sel_value=255,255,255,240
+divider=50,50,55,120
+np_label=180,180,185,170
+np_text=220,220,225,210
+np_dim=140,140,145,170
+credit=70,70,75,130
+corner=8
+stripe=0
+style=minimal
