@@ -47,7 +47,6 @@ GTA6-FM injects a **Custom** station into GTA VI's radio wheel and renders a ful
 | | |
 |---|---|
 | **Radio Wheel** | Custom station in the GTA VI radio wheel with live song names |
-| **Auto-Tune on Entry** | Automatically tunes to Custom when entering a vehicle |
 | **Controller Input** | Full DualSense support through MVFG bridge |
 | **Coexistence** | Game audio and FM audio play simultaneously |
 
