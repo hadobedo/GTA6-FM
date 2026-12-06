@@ -31,3 +31,31 @@ the ring is written, never code.
 - The SDK's kernel read/write primitive is not thread-safe. Two threads using it left the player stuck in the
   kernel. `kwrap.c` serializes every `kernel_*` call through one mutex (`-Wl,--wrap`).
 
+## The GTA6-FM station: `station=vault` (game.c, method after VI-Patch's radio inject)
+
+The passthrough needs a station the game really streams. VI-Patch's host, Thrillbilly Mud Club (0xFD094486), has
+no playable audio of its own, so GTA6-FM uses **The Vault** (0x914C61B6), a hidden station that streams normally.
+
+- **On the wheel.** The radio update (around 0x6A9FC09) rebuilds the wheel every frame from the stations whose
+  asset flags (u32 at asset+1) are not hidden. Editing the list alone is undone. Instead, The Vault's hidden
+  bit 0x4 is cleared and radio +0x978 is set (list changed).
+- **Name.** The Vault's UI row (`[obj+8]`, 0x18-byte rows {hash, text key, icon key}) gets text key 0xFD094486.
+  The name capture finds that text object, and its string pointer goes to one of two 192-byte bss buffers
+  (0xE7C6CC0 and 0xE7C6D80), used in turn: `name~n~title~n~artist~n~~n~controls`. `~n~` is the game's line
+  break, and `~INPUT_SCRIPT_LT~` / `_RT~` / `_LS~` are its button glyphs.
+- **No song line.** "Current track of a station" (0x1B482B0) returns NULL for The Vault. This is a 25-byte cave at
+  0x8F6B5A0, chained in front of whatever jump is already on that site.
+- **Wheel buttons**, read only. The radio wheel is open when:
+  - slow-time bit 0x04 of [0xADB71AC] is set and [0xADB71AD] == 0, and
+  - the wheel script's station callback is registered at radio +0xD88 (function reference 0x0010A92E).
+
+  In a car the tuned station (+0xF68) must be GTA6-FM. At a stationary radio (a radio on a table etc.) nothing is
+  tuned (+0xF68 = 0), so the wheel's last selection event says which station is highlighted: its index into the
+  station list (radio +0x40). Pad held word [0xE063660]: R2 0x2, L2 0x1, L3 0x200.
+- **Live label.** The open wheel builds a label only on a selection event. After a song change, one "focus the
+  station already shown" event goes into listener 0x2C790E9C's queue (event manager [0xE7688E0]), so the label is
+  built again with no hop.
+  - Write order: the slot first, then tail + 1, then count = 1, checked after each write.
+  - An event not served within 2 s is taken back out.
+  - After two failures the live label is off until the game restarts.
+

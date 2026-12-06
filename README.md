@@ -33,6 +33,8 @@ GTA6-FM injects a **Custom** station into GTA VI's radio wheel and renders a ful
 | **Gapless Playback** | Seamless transitions between tracks |
 | **Resume Playback** | Remembers last category and track across restarts |
 | **Game Radio Output** | `output=radio` (default): plays through the game's own radio stream: car speakers, muffling, radio volume, a parked car keeps playing |
+| **Own Station** | `output=radio` + `station=vault`: GTA6-FM is a real station on the wheel with folder / title / artist and button glyphs |
+| **Wheel Buttons** | With the wheel open on the station (car or stationary radio): L2 / R2 skip, L3 shuffle on/off |
 
 ### HDR GPU Overlay (MVFG Bridge)
 | | |
@@ -104,8 +106,10 @@ Pre-built ELFs are in the `release/` folder. Default: PS5 IP `10.0.0.196`, paylo
 
 1. Start GTA VI
 2. Send the payload — wait for "FM injected" notification
-3. Get in a vehicle and tune any station — the music replaces it (with `output=speaker`: FM auto-tunes to Custom)
+3. Get in a vehicle — FM auto-tunes to the **GTA6-FM** station (The Vault's slot; its label shows the folder, e.g. **Jellyfin**). With `station=tuned` tune any station and the music replaces it; with `output=speaker` FM auto-tunes to **Custom**
 4. Press **R1 + Down** to open the full overlay menu
+
+With the radio wheel open on GTA6-FM, **L2 / R2** skip and **L3** toggles shuffle; this works at stationary radios too.
 
 ## Custom Stations
 
@@ -197,16 +201,25 @@ Edit `/data/gta6-fm/radio.txt` (auto-created on first run):
 shuffle=1          # 1 = shuffle / 0 = sequential
 volume=35          # 0-100 (speaker output)
 output=radio       # radio = through the game's radio / speaker = ShellUI side channel, Custom station
-track_notify=0     # 1 = a notification for every song
+track_notify=0     # 1 = a notification for every song / shuffle change
+station=vault      # with output=radio: vault = GTA6-FM is its own wheel station / tuned = plays over the tuned station
 ```
 
 ### Output
 
-- `output=radio` feeds the player's audio into the decoded stream of whichever station is tuned (see
+- `output=radio` feeds the player's audio into the game's own decoded radio stream (see
   [docs/game-radio.md](docs/game-radio.md)). The game does the rest: the car's speakers and position, door and
   exterior muffling, the radio volume setting, and a car left running keeps playing it.
 - `output=speaker` is the original output: a separate audio stub in SceShellUI with the silent **Custom** station.
   The text menu shown without the MVFG bridge is drawn by that stub, so it needs `output=speaker`.
+
+### Station
+
+- `station=vault` (with `output=radio`): the game's hidden station **The Vault** is put on the wheel and becomes the
+  GTA6-FM station; its label shows the folder, title and artist, and the controls with the game's button glyphs.
+  Other stations play normally. Shuffle (L3, the Settings tab or the `shuffle` command) reorders right away and
+  the song keeps playing.
+- `station=tuned`: no station of its own; the music replaces whichever station is tuned.
 
 ## Remote Control
 
@@ -222,6 +235,7 @@ echo "next" | nc -u <ps5-ip> 9112
 | `pause` / `resume` | Pause / resume |
 | `stop` | Stop player |
 | `vol 50` | Set volume |
+| `shuffle` | Shuffle on/off (a new order each time it is turned on) |
 | `status` / `diag` | Get info |
 
 ## Local Music
@@ -255,7 +269,7 @@ Upload audio files via FTP to `/data/gta6-fm/` or put them on USB under a `radio
 8. MVFG's present thread composites the overlay into every game frame
 
 With `output=radio` steps 4–5 are replaced: the player writes its PCM into the game's own radio stream
-(`passthru.c`). See [docs/game-radio.md](docs/game-radio.md).
+(`passthru.c`), and with `station=vault` The Vault is the station on the wheel instead of Custom. See [docs/game-radio.md](docs/game-radio.md).
 
 ## Project Structure
 
@@ -330,6 +344,9 @@ Stations discovered via [radio-browser.info](https://www.radio-browser.info/). A
 
 - **MVFG** — Frame generation mod providing the HDR overlay bridge, tile-ordered compositing pipeline, shared-memory input forwarding, and double-buffered render surface. GTA6-FM's entire overlay UI is composited through MVFG's present thread
 - **[VI-Patch](https://github.com/ZiZc3/VI-Patch)** by ZiZc3 — Radio wheel injection, code caves, vehicle detection, name capture, and game integration architecture. GTA6-FM's game integration is built on VI-Patch's reverse engineering of GTA VI's radio system (PPSA38500 v01.002.001)
+- **VI-Patch** — the native station recipe (unhiding a hidden station, the wheel label text, the blank song line),
+  the L2 / R2 wheel buttons, the button glyph line and the live label refresh are after VI-Patch's code and notes
+- **lowbit** (viradio, VI-Patch PRs #122 / #174) — the song-in-label idea, radio-wheel-open detection and the live label method
 - [dr_libs](https://github.com/mackron/dr_libs) by David Reid — MP3, FLAC, WAV decoding (public domain / MIT-0)
 - [stb_vorbis, stb_image, stb_truetype](https://github.com/nothings/stb) by Sean Barrett — OGG Vorbis decoding, image loading, font rendering (public domain)
 - [PS5 Payload SDK](https://github.com/john-tornblom/ps5-payload-sdk) by John Tornblom

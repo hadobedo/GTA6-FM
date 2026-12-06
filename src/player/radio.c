@@ -55,7 +55,8 @@ static int  g_svclog_count;            /* total lines captured */
 static struct sockaddr_in g_to;
 static uint32_t g_seq;
 static int g_out_radio = 1;     // output=radio: through the game's own radio stream (passthru.c) | speaker: ShellUI audio out
-static int g_track_notify;      // track_notify=1: a notification per song
+static int g_track_notify;      // track_notify=1: a notification per song (and shuffle change)
+static int g_station = 1;       // station=vault: with output=radio, The Vault becomes the GTA6-FM station | tuned: any station
 
 static void L(const char *fmt, ...) {
     if (!g_log) return;
@@ -175,8 +176,10 @@ static void load_settings(void) {
                        "tags=1\n"
                        "# output=radio: through the game's own radio (muffling, car speakers); speaker: separate ShellUI output\n"
                        "output=radio\n"
-                       "# track_notify=1: a notification for every song (output=radio)\n"
+                       "# track_notify=1: a notification for every song (output=radio) and shuffle change\n"
                        "track_notify=0\n"
+                       "# with output=radio: station=vault: GTA6-FM is its own station on the wheel (The Vault's slot); tuned: plays over any station\n"
+                       "station=vault\n"
                        "# autostart=0: wait for Custom station in wheel; 1: play right away\n"
                        "autostart=0\n");
             fclose(f);
@@ -193,6 +196,7 @@ static void load_settings(void) {
         else if (!strncmp(l, "widget=", 7)) g_widget = atoi(l + 7) != 0;
         else if (!strncmp(l, "output=", 7)) g_out_radio = strncmp(l + 7, "speaker", 7) != 0;
         else if (!strncmp(l, "track_notify=", 13)) g_track_notify = atoi(l + 13) != 0;
+        else if (!strncmp(l, "station=", 8)) g_station = strncmp(l + 8, "tuned", 5) != 0;
         else if (!strncmp(l, "autostart=", 10)) (void)0;
     }
     fclose(f);
@@ -235,8 +239,10 @@ static void save_settings(void) {
                "tags=%d\n"
                "widget=%d\n"
                "output=%s\n"
-               "track_notify=%d\n",
-           g_shuffle, g_volume, g_target, g_use_tags, g_widget, g_out_radio ? "radio" : "speaker", g_track_notify);
+               "track_notify=%d\n"
+               "station=%s\n",
+           g_shuffle, g_volume, g_target, g_use_tags, g_widget, g_out_radio ? "radio" : "speaker", g_track_notify,
+           g_station ? "vault" : "tuned");
     fclose(f);
 }
 #define FAV_FILE DIR_ "/favorites.txt"
@@ -656,6 +662,10 @@ struct category { char name[32]; int type; char path[256]; };
 static struct category g_cats[MAX_CATS];
 static int g_ncat;
 static int g_cur_cat;
+static char *g_canon[MAXT];     // the folder's own order (sorted / Jellyfin's), what shuffle off goes back to
+static void shuffle_tracks(void) {
+    for (int i = g_nt - 1; i > 0; i--) { int j = rand() % (i + 1); char *x = g_tracks[i]; g_tracks[i] = g_tracks[j]; g_tracks[j] = x; }
+}
 
 static void scan_categories(void) {
     g_ncat = 0;
@@ -750,9 +760,10 @@ static void reload_playlist(int cat) {
     }
     if (!g_nt) return;
     if (g_cats[cat].type != 6) qsort(g_tracks, g_nt, sizeof g_tracks[0], cmp);   // Jellyfin: album / playlist order
+    memcpy(g_canon, g_tracks, g_nt * sizeof g_tracks[0]);
     if (g_shuffle) {
         srand((unsigned)time(NULL));
-        for (int i = g_nt - 1; i > 0; i--) { int j = rand() % (i + 1); char *x = g_tracks[i]; g_tracks[i] = g_tracks[j]; g_tracks[j] = x; }
+        shuffle_tracks();
     }
     g_cur_cat = cat;
 }
@@ -778,6 +789,19 @@ static int g_tab;               /* 0=folders, 1=tracks, 2=settings */
 static int g_folder_sel;
 static int g_settings_sel;
 
+// wheel L3 / Settings "Order" / "shuffle" command: reshuffle, or back to the folder's order; the song keeps playing
+static void toggle_shuffle(void) {
+    if (!g_nt) return;
+    char *cur = g_tracks[g_cur];
+    g_shuffle = !g_shuffle;
+    if (g_shuffle) shuffle_tracks();
+    else memcpy(g_tracks, g_canon, g_nt * sizeof g_tracks[0]);
+    for (int k = 0; k < g_nt; k++) if (g_tracks[k] == cur) { g_cur = k; break; }
+    g_thumb_start = -1;
+    save_settings();
+    L("shuffle %s (track %d of %d)", g_shuffle ? "on, reshuffled" : "off, folder order", g_cur + 1, g_nt);
+    if (g_track_notify) notify(g_shuffle ? "Shuffle on" : "Shuffle off");
+}
 static int find_cat(int type) {
     for (int i = 0; i < g_ncat; i++)
         if (g_cats[i].type == type) return i;
@@ -927,7 +951,7 @@ static int settings_event(int ev) {
     case GMENU_LEFT: case GMENU_RIGHT: {
         int d = (ev == GMENU_RIGHT) ? 1 : -1;
         switch (g_settings_sel) {
-        case 0: g_shuffle = !g_shuffle; changed = 1; break;
+        case 0: toggle_shuffle(); changed = 1; break;
         case 1: {
             int tc = ov_theme_count();
             int t = ov_get_theme() + d;
@@ -955,7 +979,7 @@ static int settings_event(int ev) {
     } break;
     case GMENU_CROSS:
         switch (g_settings_sel) {
-        case 0: g_shuffle = !g_shuffle; changed = 1; break;
+        case 0: toggle_shuffle(); changed = 1; break;
         case 1: {
             int tc = ov_theme_count();
             int t = ov_get_theme() + 1;
@@ -1330,14 +1354,44 @@ static void apply_mode(void) {
         g_custom_active = game_station_is_custom();
     apply_pause();
 }
-// auto-tune (getting in a car, opening the menu): the Custom station; output=radio plays over the tuned one instead
+// auto-tune (getting in a car, opening the menu): the Custom station, or with output=radio the GTA6-FM station
+// (station=vault); station=tuned plays over whatever is tuned
 static void tune_ours(void) {
     if (!g_out_radio) game_tune_custom();
+    else if (g_station) game_tune_station();
 }
-static double g_readd_t;
+static double g_readd_t, g_wpoll;
 static int g_reload_pending;
+// wheel label: folder / title / artist, an empty line, then the controls with the game's own button glyphs (as
+// VI-Patch: ~INPUT_SCRIPT_LT~ / _RT~ = L2 / R2). Label buffer 192 bytes (game.c ST_LBL_N): title and artist cut to fit.
+static void station_label(void) {
+    char lbl[320], art[192], tit[192], ctl[128]; const char *ti = g_title, *sep = strstr(g_title, " - ");
+    art[0] = 0;
+    if (sep) { size_t n = (size_t)(sep - g_title); if (n >= sizeof art) n = sizeof art - 1; memcpy(art, g_title, n); art[n] = 0; ti = sep + 3; }
+    snprintf(tit, sizeof tit, "%s", ti);
+    snprintf(ctl, sizeof ctl, "~n~~n~~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip   ~INPUT_SCRIPT_LS~ Shuffle: %s", g_shuffle ? "On" : "Off");
+    const char *nm = g_cats[g_cur_cat].type == 0 ? "GTA6-FM" : g_cats[g_cur_cat].name;
+    int room = 191 - (int)strlen(nm) - (int)strlen("~n~~n~") - (int)strlen(ctl);   // for title + artist
+    while ((int)(strlen(tit) + strlen(art)) > room) {     // trim the longer one, on a UTF-8 boundary, with ".."
+        char *v = strlen(tit) >= strlen(art) ? tit : art; size_t n = strlen(v);
+        if (n <= 3) { v[0] = 0; continue; }
+        n -= 3; while (n && ((unsigned char)v[n] & 0xC0) == 0x80) n--;
+        memcpy(v + n, "..", 3);
+    }
+    if (g_title[0]) snprintf(lbl, sizeof lbl, art[0] ? "%s~n~%s~n~%s%s" : "%s~n~%s%s%s", nm, tit, art, ctl);
+    else snprintf(lbl, sizeof lbl, "%s%s", nm, ctl);
+    game_station_label(lbl);
+}
 static int poll_game(void) {
     double t = now_s();
+    if (g_game_ok && g_out_radio && g_station && t - g_wpoll >= 0.05) {   // wheel open on the station: R2 / L2 / L3
+        g_wpoll = t;
+        int w = game_wheel_pad();
+        game_station_live_tick();
+        if (w == 1) { L("wheel: R2: next song"); return C_NEXT; }
+        if (w == -1) { L("wheel: L2: previous song"); return C_PREV; }
+        if (w == 2) toggle_shuffle();
+    }
     double interval = g_menu_open ? 0.016 : (game_has_bridge() ? 0.05 : 0.25);
     if (t - g_gpoll < interval) return C_NONE;
     g_gpoll = t;
@@ -1471,7 +1525,9 @@ static int poll_game(void) {
     }
 
     if (g_custom_active)
-        game_update_name(g_title);
+        game_update_name(g_title);   // no-op in station mode (the label is station_label's)
+    if (g_out_radio && g_station)
+        station_label();
     { static int wd; if (wd<3) { wd++; L("ov-diag: wid=%d paused=%d auto_p=%d", g_widget, g_paused, g_auto_pause); } }
     if (g_widget && !g_paused) {
         static double g_wt;
@@ -1486,7 +1542,7 @@ static int poll_game(void) {
         if (pad == 1) return C_NEXT;
         if (pad == -1) return C_PREV;
     }
-    if (t - g_readd_t >= 10.0) {
+    if (t - g_readd_t >= 10.0 && !(g_out_radio && g_station)) {
         g_readd_t = t;
         if (game_check_readd()) {
             for (int retry = 0; retry < 15; retry++) {
@@ -1500,6 +1556,7 @@ static int poll_game(void) {
 static double g_cmd_t;
 static int g_ctl = -1;
 static int do_cmd(const char *c) {
+    if (!strncmp(c, "shuffle", 7)) { toggle_shuffle(); return C_NONE; }
     if (!strncmp(c, "next", 4)) return C_NEXT;
     if (!strncmp(c, "prev", 4)) return C_PREV;
     if (!strncmp(c, "stop", 4)) return C_STOP;
@@ -2050,9 +2107,10 @@ int main(void) {
 
     L("game: waiting for radio wheel...");
 
+    int st_mode = g_out_radio && g_station;   // station mode: no Custom station, just the radio object
     for (int retry = 0; retry < 30; retry++) {
-        if (game_add_custom() == 0) break;
-        if (retry == 29) L("game: could not inject Custom station after 60s");
+        if ((st_mode ? game_wait_obj() : game_add_custom()) == 0) break;
+        if (retry == 29) L(st_mode ? "game: radio object not ready after 60s" : "game: could not inject Custom station after 60s");
         usleep(2000000);
     }
     if (game_install_caves() == 0) {
@@ -2069,6 +2127,10 @@ int main(void) {
     }
 
     if (g_out_radio) {
+        if (g_station && g_game_ok) {     // before the injector starts, so it never feeds another station
+            uint64_t d = game_station_setup();
+            if (d) { pt_only(d); L("output: only on the GTA6-FM station 0x%llx (The Vault)", (unsigned long long)d); notify("GTA6-FM is on the radio wheel"); }
+        }
         if (pt_start(game_get_pid(), L)) { notify("radio passthrough could not start"); return 1; }
         L("output: through the game's radio (passthrough), pid %d", (int)game_get_pid());
     }
@@ -2107,7 +2169,7 @@ int main(void) {
         if (c == C_STOP) break;
         if (c == C_RELOAD) { i = 0; pkt(8, NULL, 0); continue; }
         if (c == C_NEXT || c == C_PREV) pkt(8, NULL, 0);
-        i = c == C_PREV ? (i + g_nt - 1) % g_nt : (i + 1) % g_nt;
+        i = c == C_PREV ? (g_cur + g_nt - 1) % g_nt : (g_cur + 1) % g_nt;   // g_cur may have moved (shuffle toggle)
     }
     pkt(8, NULL, 0);
     pkt(3, NULL, 0);

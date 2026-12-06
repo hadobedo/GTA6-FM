@@ -30,6 +30,7 @@ static void (*g_log)(const char *fmt, ...);
 static int16_t g_q[QCAP * 2];
 static atomic_long g_rd, g_wr;        // frames, monotonic
 static atomic_int g_flush, g_paused, g_active;
+static _Atomic uint64_t g_only;
 static long g_fed, g_under, g_commits;   // frames fed / frames of silence on underrun / chunks replaced
 
 static int rd(uint64_t a, void *v, size_t n) { return kernel_proc_copyout(g_pid, (intptr_t)a, v, n); }
@@ -49,6 +50,7 @@ long pt_buffered(void) { return atomic_load(&g_wr) - atomic_load(&g_rd); }
 void pt_flush(void) { atomic_store(&g_flush, 1); }
 void pt_pause(int on) { atomic_store(&g_paused, on); }
 int pt_active(void) { return atomic_load(&g_active); }
+void pt_only(uint64_t st) { atomic_store(&g_only, st); }
 
 // fill out[0..n) bytes from the queue (silence past what's queued)
 static void pop(uint8_t *out, uint32_t n) {
@@ -114,8 +116,10 @@ static void *thread(void *arg) {
             int scanned = 0;
             if (robj) {
                 uint8_t on = 0; rd(robj + 0x1008, &on, 1);
-                uint64_t cur = rq(robj + 0xF68);   // 0 for a frame while leaving the car: the station is kept
-                if (on && cur && cur != station) { station = cur; if (g_log) g_log("passthru: station 0x%lx", (unsigned long)cur); }
+                uint64_t cur = rq(robj + 0xF68);
+                uint64_t only = atomic_load(&g_only);
+                if (only && on && cur && cur != only) station = 0;   // tuned to another station (cur 0 = leaving the car: keep it)
+                if (on && cur && cur != station && (!only || cur == only)) { station = cur; if (g_log) g_log("passthru: station 0x%lx", (unsigned long)cur); }
                 for (int i = 0; i < 8; i++) resolve(robj, i, &scanned);
                 // primary = a stereo pair of the target station; keep the current one while it lasts
                 // else a mono one (out of the car the parked car plays the station as a mono 3D sound): music mixed down

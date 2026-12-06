@@ -9,4 +9,5 @@ long pt_buffered(void);                                        // frames queued
 void pt_flush(void);                                           // drop queued audio (skip track)
 void pt_pause(int on);                                         // paused: the station's own audio plays
 int  pt_active(void);                                          // 1 while a target station stream is being fed
+void pt_only(uint64_t station);                                // feed only this station (0: whatever is tuned)
 #endif
