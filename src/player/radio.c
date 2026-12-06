@@ -30,6 +30,7 @@
 #include "gpu_overlay.h"
 #include "cover_art.h"
 #include "jellyfin.h"
+#include "passthru.h"
 #include "radio_icon_png.h"
 #include "../svc/svc_inject.h"
 
@@ -53,6 +54,8 @@ static int  g_svclog_idx;              /* next write slot (circular) */
 static int  g_svclog_count;            /* total lines captured */
 static struct sockaddr_in g_to;
 static uint32_t g_seq;
+static int g_out_radio = 1;     // output=radio: through the game's own radio stream (passthru.c) | speaker: ShellUI audio out
+static int g_track_notify;      // track_notify=1: a notification per song
 
 static void L(const char *fmt, ...) {
     if (!g_log) return;
@@ -99,6 +102,12 @@ static double now_s(void) {
 }
 
 static void pkt(uint8_t type, const void *data, int bytes) {
+    if (g_out_radio) {
+        if (type == 2) pt_push((const int16_t *)data, bytes / 4);
+        else if (type == 6 || type == 7) pt_pause(type == 6);
+        else if (type == 8) pt_flush();
+        return;
+    }
     static uint8_t b[sizeof(struct vr_hdr) + PKT * 4];
     struct vr_hdr h = {{'V', 'R', 'A', 'D'}, type, 0, 0, g_seq++};
     memcpy(b, &h, sizeof h);
@@ -106,6 +115,7 @@ static void pkt(uint8_t type, const void *data, int bytes) {
     sendto(g_sock, b, sizeof h + bytes, 0, (struct sockaddr *)&g_to, sizeof g_to);
 }
 static void pkt_begin(pid_t game_pid) {
+    if (g_out_radio) return;
     static uint8_t b[sizeof(struct vr_hdr)];
     struct vr_hdr h = {{'V', 'R', 'A', 'D'}, 1, 0, 0, (uint32_t)game_pid};
     memcpy(b, &h, sizeof h);
@@ -123,6 +133,7 @@ static void write_nowplaying(const char *name) {
 }
 
 static long ping(void) {
+    if (g_out_radio) return pt_buffered();
     pkt(4, NULL, 0);
     char r[64];
     ssize_t n = recv(g_sock, r, sizeof r - 1, 0);
@@ -162,6 +173,10 @@ static void load_settings(void) {
                        "loudness=-12\n"
                        "# tags=1: read song tags (Artist - Title); 0: file names only\n"
                        "tags=1\n"
+                       "# output=radio: through the game's own radio (muffling, car speakers); speaker: separate ShellUI output\n"
+                       "output=radio\n"
+                       "# track_notify=1: a notification for every song (output=radio)\n"
+                       "track_notify=0\n"
                        "# autostart=0: wait for Custom station in wheel; 1: play right away\n"
                        "autostart=0\n");
             fclose(f);
@@ -176,6 +191,8 @@ static void load_settings(void) {
         else if (!strncmp(l, "loudness=", 9)) g_target = atof(l + 9);
         else if (!strncmp(l, "tags=", 5)) g_use_tags = atoi(l + 5) != 0;
         else if (!strncmp(l, "widget=", 7)) g_widget = atoi(l + 7) != 0;
+        else if (!strncmp(l, "output=", 7)) g_out_radio = strncmp(l + 7, "speaker", 7) != 0;
+        else if (!strncmp(l, "track_notify=", 13)) g_track_notify = atoi(l + 13) != 0;
         else if (!strncmp(l, "autostart=", 10)) (void)0;
     }
     fclose(f);
@@ -216,8 +233,10 @@ static void save_settings(void) {
                "volume=%d\n"
                "loudness=%g\n"
                "tags=%d\n"
-               "widget=%d\n",
-           g_shuffle, g_volume, g_target, g_use_tags, g_widget);
+               "widget=%d\n"
+               "output=%s\n"
+               "track_notify=%d\n",
+           g_shuffle, g_volume, g_target, g_use_tags, g_widget, g_out_radio ? "radio" : "speaker", g_track_notify);
     fclose(f);
 }
 #define FAV_FILE DIR_ "/favorites.txt"
@@ -1305,9 +1324,15 @@ static void apply_pause(void) {
 }
 static void apply_mode(void) {
     g_auto_pause = 0;
-    if (g_game_ok)
+    if (g_out_radio)              // plays while a station stream is there to feed
+        g_custom_active = pt_active();
+    else if (g_game_ok)
         g_custom_active = game_station_is_custom();
     apply_pause();
+}
+// auto-tune (getting in a car, opening the menu): the Custom station; output=radio plays over the tuned one instead
+static void tune_ours(void) {
+    if (!g_out_radio) game_tune_custom();
 }
 static double g_readd_t;
 static int g_reload_pending;
@@ -1329,13 +1354,14 @@ static int poll_game(void) {
         if (v >= 0 && v != g_inveh) {
             L("vehicle: %s", v ? "in" : "out");
             ov_diag(v ? "veh:in" : "veh:out");
-            if (v && !g_inveh) game_tune_custom();
+            if (v && !g_inveh) tune_ours();
             g_inveh = v;
         }
         int was_custom = g_custom_active;
         apply_mode();
         if (g_custom_active && !was_custom) {
             L("Custom station selected -> resume");
+            if (g_out_radio && g_track_notify && g_title[0]) notify("\xe2\x99\xaa %s", g_title);
         } else if (!g_custom_active && was_custom) {
             L("Custom station deselected -> pause");
         }
@@ -1365,7 +1391,7 @@ static int poll_game(void) {
             g_menu_sel = 0;
             g_pending_cat = g_cur_cat;
             g_browse_used = 0;
-            game_tune_custom();
+            tune_ours();
             send_menu_state(1);
             menu_build(); ov_set_text(g_menu_text);
             ov_set_now_playing(g_cats[g_cur_cat].name, g_title);
@@ -1742,6 +1768,7 @@ static int play(const char *path) {
     }
     if (!g_paused)
         write_nowplaying(g_title);
+    if (g_track_notify && g_out_radio && pt_active()) notify("\xe2\x99\xaa %s", g_title);
     g_lvl = track_gain(g_cur);
     L("playing %s (%u Hz, %u ch) level %.2f", path, rate, ch, g_lvl);
     unsigned long long total_frames = vr_length(d);
@@ -1834,6 +1861,7 @@ static int play_stream(const char *url) {
     if (!g_paused)
         write_nowplaying(g_title);
     L("streaming %s (%u Hz, %u ch)", redact(url), rate, ch);
+    if (g_track_notify && g_out_radio && pt_active()) notify("\xe2\x99\xaa %s", g_title);
     static int16_t in[CHUNK * 8];
     static int16_t out[PKT * 2];
     static float outf[PKT * 2];
@@ -1881,7 +1909,9 @@ done:
     return cmd;
 }
 
+void kwrap_enable(void);
 int main(void) {
+    kwrap_enable();
     mkdir(DIR_, 0777);
     mkdir(DIR_ "/icons", 0777);
     { struct stat st;
@@ -1989,7 +2019,7 @@ int main(void) {
     }
     load_loudness();
 
-    if (vr_inject_service(Ls) < 0) { L("speaker service could not start"); return 1; }
+    if (!g_out_radio && vr_inject_service(Ls) < 0) { L("speaker service could not start"); return 1; }
 
     // game integration: wait for GTA VI, inject Custom station, install caves
     L("waiting for GTA VI...");
@@ -2038,6 +2068,10 @@ int main(void) {
         notify("FM injected");
     }
 
+    if (g_out_radio) {
+        if (pt_start(game_get_pid(), L)) { notify("radio passthrough could not start"); return 1; }
+        L("output: through the game's radio (passthrough), pid %d", (int)game_get_pid());
+    }
     g_sock = socket(AF_INET, SOCK_DGRAM, 0);
     struct timeval tv = {.tv_sec = 0, .tv_usec = 200 * 1000};
     setsockopt(g_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);

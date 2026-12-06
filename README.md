@@ -32,6 +32,7 @@ GTA6-FM injects a **Custom** station into GTA VI's radio wheel and renders a ful
 | **Band-Limited Resampler** | Windowed-sinc Kaiser resampling to 48 kHz — no aliasing |
 | **Gapless Playback** | Seamless transitions between tracks |
 | **Resume Playback** | Remembers last category and track across restarts |
+| **Game Radio Output** | `output=radio` (default): plays through the game's own radio stream: car speakers, muffling, radio volume, a parked car keeps playing |
 
 ### HDR GPU Overlay (MVFG Bridge)
 | | |
@@ -103,7 +104,7 @@ Pre-built ELFs are in the `release/` folder. Default: PS5 IP `10.0.0.196`, paylo
 
 1. Start GTA VI
 2. Send the payload — wait for "FM injected" notification
-3. Get in a vehicle — FM auto-tunes to Custom and starts playing
+3. Get in a vehicle and tune any station — the music replaces it (with `output=speaker`: FM auto-tunes to Custom)
 4. Press **R1 + Down** to open the full overlay menu
 
 ## Custom Stations
@@ -194,8 +195,18 @@ Edit `/data/gta6-fm/radio.txt` (auto-created on first run):
 
 ```
 shuffle=1          # 1 = shuffle / 0 = sequential
-volume=35          # 0-100
+volume=35          # 0-100 (speaker output)
+output=radio       # radio = through the game's radio / speaker = ShellUI side channel, Custom station
+track_notify=0     # 1 = a notification for every song
 ```
+
+### Output
+
+- `output=radio` feeds the player's audio into the decoded stream of whichever station is tuned (see
+  [docs/game-radio.md](docs/game-radio.md)). The game does the rest: the car's speakers and position, door and
+  exterior muffling, the radio volume setting, and a car left running keeps playing it.
+- `output=speaker` is the original output: a separate audio stub in SceShellUI with the silent **Custom** station.
+  The text menu shown without the MVFG bridge is drawn by that stub, so it needs `output=speaker`.
 
 ## Remote Control
 
@@ -243,6 +254,9 @@ Upload audio files via FTP to `/data/gta6-fm/` or put them on USB under a `radio
 7. Renders overlay UI into tile-ordered HDR buffer via `fm_bridge` shared memory
 8. MVFG's present thread composites the overlay into every game frame
 
+With `output=radio` steps 4–5 are replaced: the player writes its PCM into the game's own radio stream
+(`passthru.c`). See [docs/game-radio.md](docs/game-radio.md).
+
 ## Project Structure
 
 ```
@@ -255,6 +269,8 @@ src/
     decoders.c         MP3/FLAC/WAV/OGG (dr_libs + stb_vorbis)
     stream.c           HTTP streaming, ICY metadata, DNS
     jellyfin.c         Jellyfin library / playlist loading, covers
+    passthru.c         output=radio: PCM into the game's radio stream
+    kwrap.c            serializes the SDK's kernel r/w calls across threads
     fm_bridge.h        MVFG shared-memory bridge struct definition
     radio_icon_png.h   Embedded radio icon (auto-generated C byte array)
   svc/                 Audio service
