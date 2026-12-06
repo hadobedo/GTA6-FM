@@ -31,6 +31,7 @@
 #include "cover_art.h"
 #include "jellyfin.h"
 #include "passthru.h"
+#include "wheel_art.h"
 #include "radio_icon_png.h"
 #include "../svc/svc_inject.h"
 
@@ -57,6 +58,7 @@ static uint32_t g_seq;
 static int g_out_radio = 1;     // output=radio: through the game's own radio stream (passthru.c) | speaker: ShellUI audio out
 static int g_track_notify;      // track_notify=1: a notification per song (and shuffle change)
 static int g_station = 1;       // station=vault: with output=radio, The Vault becomes the GTA6-FM station | tuned: any station
+static int g_wheel_art;         // album art on the station's wheel icon (Jellyfin tracks)
 
 static void L(const char *fmt, ...) {
     if (!g_log) return;
@@ -1826,6 +1828,7 @@ static int play(const char *path) {
     if (!g_paused)
         write_nowplaying(g_title);
     if (g_track_notify && g_out_radio && pt_active()) notify("\xe2\x99\xaa %s", g_title);
+    if (g_wheel_art) wheel_art_track(path);
     g_lvl = track_gain(g_cur);
     L("playing %s (%u Hz, %u ch) level %.2f", path, rate, ch, g_lvl);
     unsigned long long total_frames = vr_length(d);
@@ -1918,6 +1921,7 @@ static int play_stream(const char *url) {
     if (!g_paused)
         write_nowplaying(g_title);
     L("streaming %s (%u Hz, %u ch)", redact(url), rate, ch);
+    if (g_wheel_art) wheel_art_track(url);
     if (g_track_notify && g_out_radio && pt_active()) notify("\xe2\x99\xaa %s", g_title);
     static int16_t in[CHUNK * 8];
     static int16_t out[PKT * 2];
@@ -2130,6 +2134,7 @@ int main(void) {
         if (g_station && g_game_ok) {     // before the injector starts, so it never feeds another station
             uint64_t d = game_station_setup();
             if (d) { pt_only(d); L("output: only on the GTA6-FM station 0x%llx (The Vault)", (unsigned long long)d); notify("GTA6-FM is on the radio wheel"); }
+            if (d && wheel_art_start(L) == 0) { g_wheel_art = 1; L("wheel art: album art thread on"); }
         }
         if (pt_start(game_get_pid(), L)) { notify("radio passthrough could not start"); return 1; }
         L("output: through the game's radio (passthrough), pid %d", (int)game_get_pid());
@@ -2173,6 +2178,7 @@ int main(void) {
     }
     pkt(8, NULL, 0);
     pkt(3, NULL, 0);
+    if (g_wheel_art) wheel_art_stop();
     if (g_game_ok) game_cleanup_caves();
     unlink(DIR_ "/radio.lock");
     drain_service_log();

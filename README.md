@@ -35,6 +35,7 @@ GTA6-FM injects a **Custom** station into GTA VI's radio wheel and renders a ful
 | **Game Radio Output** | `output=radio` (default): plays through the game's own radio stream: car speakers, muffling, radio volume, a parked car keeps playing |
 | **Own Station** | `output=radio` + `station=vault`: GTA6-FM is a real station on the wheel with folder / title / artist and button glyphs |
 | **Wheel Buttons** | With the wheel open on the station (car or stationary radio): L2 / R2 skip, L3 shuffle on/off |
+| **Wheel Album Art** | The station's wheel icon shows the playing Jellyfin track's cover |
 
 ### HDR GPU Overlay (MVFG Bridge)
 | | |
@@ -285,6 +286,7 @@ src/
     jellyfin.c         Jellyfin library / playlist loading, covers
     passthru.c         output=radio: PCM into the game's radio stream
     kwrap.c            serializes the SDK's kernel r/w calls across threads
+    wheel_art.c        album art -> BC7 -> the station's wheel icon
     fm_bridge.h        MVFG shared-memory bridge struct definition
     radio_icon_png.h   Embedded radio icon (auto-generated C byte array)
   svc/                 Audio service
@@ -345,7 +347,7 @@ Stations discovered via [radio-browser.info](https://www.radio-browser.info/). A
 - **MVFG** — Frame generation mod providing the HDR overlay bridge, tile-ordered compositing pipeline, shared-memory input forwarding, and double-buffered render surface. GTA6-FM's entire overlay UI is composited through MVFG's present thread
 - **[VI-Patch](https://github.com/ZiZc3/VI-Patch)** by ZiZc3 — Radio wheel injection, code caves, vehicle detection, name capture, and game integration architecture. GTA6-FM's game integration is built on VI-Patch's reverse engineering of GTA VI's radio system (PPSA38500 v01.002.001)
 - **VI-Patch** — the native station recipe (unhiding a hidden station, the wheel label text, the blank song line),
-  the L2 / R2 wheel buttons, the button glyph line and the live label refresh are after VI-Patch's code and notes
+  the L2 / R2 wheel buttons, the button glyph line, the live label refresh and the icon lookup are after VI-Patch's code and notes
 - **lowbit** (viradio, VI-Patch PRs #122 / #174) — the song-in-label idea, radio-wheel-open detection and the live label method
 - [dr_libs](https://github.com/mackron/dr_libs) by David Reid — MP3, FLAC, WAV decoding (public domain / MIT-0)
 - [stb_vorbis, stb_image, stb_truetype](https://github.com/nothings/stb) by Sean Barrett — OGG Vorbis decoding, image loading, font rendering (public domain)

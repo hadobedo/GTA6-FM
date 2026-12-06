@@ -52,6 +52,9 @@ uint64_t game_station_setup(void);
 void game_tune_station(void);   // auto-tune to it (getting in a car, opening the menu)
 void game_station_label(const char *text);
 
+// wheel icon: The Vault's icon texture shows a 256x256 BC7 picture (64 KB); NULL = the game's own icon again
+void game_icon_set(const uint8_t *bc7);
+void game_icon_tick(void);
 // wheel open on the GTA6-FM station: 1 = next (R2), -1 = previous (L2), 2 = shuffle toggle (L3), 0 = nothing. ~50 ms polls.
 int game_wheel_pad(void);
 // live label: the open wheel rebuilds the station label after a song change (call every ~50 ms)

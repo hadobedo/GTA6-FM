@@ -1554,6 +1554,76 @@ int game_check_readd(void) {
     return 0;
 }
 
+// ---- wheel icon: The Vault's icon texture holds the album art ----
+// The icon of a UI key (VI-Patch notes, game 0x2917FA0, read only): bucket [0xE379C10 + (key & 0xFFF) * 8], count u16
+// [0xE377C00 + (key & 0xFFF) * 2], u64 entries whose low 41 bits == key >> 23; object = [[0xE376C00 + page * 8]] + off
+// (page = bits 41..48, off = bits 49..63 * 8); slot = [0xE76F230] + (u16 [object + 6] << 4), +0 = texture.
+// The Vault's texture: vtable RVA 0xA398C50, +0x38 u16 w/h 256x256, +0x3F format 0x62 (BC7), +0x18 pixel memory,
+// 64 KB of BC7 blocks in the GPU's tiled order (wheel_art.c swz). The UI row's icon exists once the wheel drew it.
+#define IC_SZ       65536
+#define IC_ORIG     "/data/gta6-fm/vault_icon.bin"   // the game's own Vault icon pixels (restored when the player stops)
+static uint8_t g_ic_orig[IC_SZ], g_ic_ours[IC_SZ];
+static int g_ic_have_orig, g_ic_on;
+static uint64_t g_ic_mem;
+
+static uint64_t icon_tex(void) {
+    if (g_pid < 0 || !g_obj) return 0;
+    uint64_t tab = rq(g_obj + O_TAB), key = 0; uint16_t cnt = 0; rd(g_obj + O_TAB_CNT, &cnt, 2);
+    for (int i = 0; tab && i < cnt && i < 64; i++) if (rdw(tab + (uint64_t)i * 0x18) == VAULT_HASH) key = rq(tab + (uint64_t)i * 0x18 + 8);
+    if (!key) return 0;
+    uint32_t lo = (uint32_t)(key & 0xFFF);
+    uint64_t bucket = rq(g_base + 0xE379C10u + lo * 8ull), ent = 0; uint16_t n = 0; rd(g_base + 0xE377C00u + lo * 2ull, &n, 2);
+    for (int i = 0; bucket && i < n && i < 512; i++) { uint64_t e = rq(bucket + i * 8ull); if ((e & ((1ull << 41) - 1)) == (key >> 23)) { ent = e; break; } }
+    if (!ent) return 0;
+    uint64_t pg = rq(g_base + 0xE376C00u + ((ent >> 41) & 0xFF) * 8); if (!pg) return 0;
+    uint64_t o = rq(pg) + (ent >> 49) * 8; uint16_t idx = 0;
+    if (rd(o + 6, &idx, 2)) return 0;
+    uint64_t sl = rq(g_base + 0xE76F230u); if (!sl) return 0;
+    uint64_t tex = rq(sl + ((uint64_t)idx << 4));
+    uint16_t wh[2] = {0}; uint8_t fmt = 0;
+    if (!tex || rq(tex) != g_base + 0xA398C50u || rd(tex + 0x38, wh, 4) || rd(tex + 0x3F, &fmt, 1) || wh[0] != 256 || wh[1] != 256 || fmt != 0x62) return 0;
+    return tex;
+}
+
+// every ~1 s and after a new picture: follow the texture (the game may reload it) and keep ours in it
+void game_icon_tick(void) {
+    uint64_t tex = icon_tex(), mem = tex ? rq(tex + 0x18) : 0;
+    if (!mem || mem < 0x10000000000ull) return;
+    static uint8_t cur[IC_SZ];
+    if (mem != g_ic_mem) {
+        if (rd(mem, cur, IC_SZ)) return;
+        if (!g_ic_have_orig) {                  // the game's own picture: kept on disk so a later run restores the real one
+            FILE *fo = fopen(IC_ORIG, "rb");
+            if (fo && fread(g_ic_orig, 1, IC_SZ, fo) == IC_SZ) g_ic_have_orig = 1;
+            if (fo) fclose(fo);
+            if (!g_ic_have_orig && !(g_ic_on && !memcmp(cur, g_ic_ours, IC_SZ))) {
+                memcpy(g_ic_orig, cur, IC_SZ); g_ic_have_orig = 1;
+                if ((fo = fopen(IC_ORIG, "wb"))) { fwrite(g_ic_orig, 1, IC_SZ, fo); fclose(fo); }
+            }
+        }
+        L("icon: The Vault icon texture %llx pixels %llx", (unsigned long long)tex, (unsigned long long)mem);
+        g_ic_mem = mem;
+        if (g_ic_on) { L("icon: cover in rc %d", wr(mem, g_ic_ours, IC_SZ)); }
+        return;
+    }
+    if (!g_ic_on) return;
+    uint8_t a[16], b[16];                          // first and a middle block still ours? else the game rewrote it
+    if (rd(mem, a, 16) || rd(mem + IC_SZ / 2 + 512, b, 16)) return;
+    if (memcmp(a, g_ic_ours, 16) || memcmp(b, g_ic_ours + IC_SZ / 2 + 512, 16)) L("icon: cover back in rc %d", wr(mem, g_ic_ours, IC_SZ));
+}
+
+// bc7 = 64 KB BC7 256x256 picture, NULL = The Vault's own icon again
+void game_icon_set(const uint8_t *bc7) {
+    if (bc7) { memcpy(g_ic_ours, bc7, IC_SZ); g_ic_on = 1; }
+    else g_ic_on = 0;
+    if (g_ic_mem && (bc7 || g_ic_have_orig)) {
+        uint64_t tex = icon_tex(), mem = tex ? rq(tex + 0x18) : 0;
+        if (mem == g_ic_mem) wr(mem, bc7 ? g_ic_ours : g_ic_orig, IC_SZ);
+        else g_ic_mem = 0;                         // moved: tick finds it again
+    }
+    game_icon_tick();
+}
+
 // ---- wheel buttons on the GTA6-FM station (ported from VI-Patch's rc_pad; wheel-open check by lowbit, VI-Patch PRs #122 / #174) ----
 // Radio wheel open = slow-time bit 0x04 of [0xADB71AC] (also the weapon wheel / abilities), game not paused
 // ([0xADB71AD] == 0), AND the radio wheel script's station callback is registered on the radio object: list at

@@ -59,3 +59,21 @@ no playable audio of its own, so GTA6-FM uses **The Vault** (0x914C61B6), a hidd
   - An event not served within 2 s is taken back out.
   - After two failures the live label is off until the game restarts.
 
+## Album art on the wheel (wheel_art.c)
+
+- **Icon lookup** (read only, from VI-Patch's notes):
+  - bucket [0xE379C10 + (key & 0xFFF) * 8], count u16 [0xE377C00 + (key & 0xFFF) * 2];
+  - the entry whose low 41 bits == key >> 23;
+  - object = [[0xE376C00 + page * 8]] + off;
+  - slot = [0xE76F230] + (u16 [object + 6] << 4), and slot +0 = the texture.
+- **The Vault's texture:** vtable 0xA398C50, 256x256, format 0x62 (BC7). Pixel memory (+0x18) is 64 KB and CPU
+  writable; a write shows at once.
+- **Block order:** blocks are GPU-tiled. Block (x, y) of the 64x64 grid sits at address bits
+  y0 y1 x0 x1 y2 x2 y3 x3 x4 x5 y4 y5 (bit 0 first).
+- **Per Jellyfin track:**
+  - the cover at 256x256 (`jf_image`: the track's `/Items/<id>/Images/Primary`, else its album's);
+  - decode with stb_image, take the centre square, scale bilinearly to 256x256;
+  - encode as BC7 mode 6, tile, and write.
+  Any other track puts The Vault's own icon back.
+- **Upkeep:** the cover is written again if the game reloads the texture. The game's own icon is saved to
+  `/data/gta6-fm/vault_icon.bin` and restored when the player stops.
